@@ -2,8 +2,19 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
-use crate::checkpoint::{self, Regions};
-use crate::hal;
+#[stable(feature = "rad_protected", since = "1.95.0")]
+pub type Regions<'a> = &'a [(*mut u8, usize, bool)];
+
+#[rustc_diagnostic_item = "checkpoint_buffer_size"]
+#[allow(dead_code)]
+const BUFFER_SIZE: usize = 2048;
+
+unsafe extern "Rust" {
+    fn __rad_checkpoint(site: u32, regions: Regions<'_>) -> bool;
+    fn __rad_await_effects(site: u32, regions: Regions<'_>);
+    fn __rad_restore(site: u32, checkpoint: Regions<'_>, await_effects: Regions<'_>);
+    fn __rad_sync();
+}
 
 #[stable(feature = "rad_protected", since = "1.95.0")]
 pub struct Runtime;
@@ -12,35 +23,25 @@ impl Runtime {
     #[stable(feature = "rad_protected", since = "1.95.0")]
     #[rustc_diagnostic_item = "checkpoint"]
     pub fn checkpoint(site: u32, regions: Regions<'_>) -> bool {
-        checkpoint::checkpoint(site, regions)
+        unsafe { __rad_checkpoint(site, regions) }
     }
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
     #[rustc_diagnostic_item = "await_effects"]
     pub fn await_effects(site: u32, regions: Regions<'_>) {
-        checkpoint::snapshot(site, regions);
+        unsafe { __rad_await_effects(site, regions) }
     }
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
     #[rustc_diagnostic_item = "restore"]
     pub fn restore(site: u32, checkpoint: Regions<'_>, await_effects: Regions<'_>) {
-        checkpoint::restore(site, checkpoint, await_effects);
+        unsafe { __rad_restore(site, checkpoint, await_effects) }
     }
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
     pub fn sync() {
-        checkpoint::sync();
+        unsafe { __rad_sync() }
     }
-}
-
-#[stable(feature = "rad_protected", since = "1.95.0")]
-pub fn init_runtime(
-    write: fn(&[u8]),
-    core_num: fn() -> u32,
-    fifo_push_blocking: fn(u32),
-    fifo_pop_blocking: fn() -> u32,
-) {
-    hal::init_hal(write, core_num, fifo_push_blocking, fifo_pop_blocking);
 }
 
 #[stable(feature = "rad_protected", since = "1.95.0")]
