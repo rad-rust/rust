@@ -149,7 +149,6 @@ fn emit_await<'tcx>(
         &runtime.checkpoint,
         &checkpoints.interval_writes,
     )?;
-    validate_payload_size(runtime.buffer_size, c_checkpoint.total_bytes)?;
 
     let rollback_site = site.new_block(c_checkpoint.target);
     emit_rollback(tcx, body, this, rollback_site, c_checkpoint.dest, runtime.restore, restore)?;
@@ -183,7 +182,6 @@ fn emit_restore_site<'tcx>(
     c_regions: Option<Vec<Region<'tcx>>>,
 ) -> Result<RestoreSite<'tcx>, String> {
     let checkpoint = emit_checkpoint(tcx, body, site, this, &runtime.await_effects, objects)?;
-    validate_payload_size(runtime.buffer_size, checkpoint.total_bytes)?;
     // Without a compare checkpoint, restore the regions that this checkpoint copies
     let c_regions = c_regions.unwrap_or(checkpoint.c_regions);
     Ok(RestoreSite { block: checkpoint.target, regions: Some((c_regions, checkpoint.ae_regions)) })
@@ -212,7 +210,6 @@ fn split_at<'tcx>(_tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>, location: &Location
 struct CheckpointData<'tcx> {
     target: BasicBlock,
     dest: Local,
-    total_bytes: u64,
     ae_regions: Local,
     c_regions: Vec<Region<'tcx>>,
 }
@@ -277,7 +274,6 @@ fn emit_checkpoint<'tcx>(
     Ok(CheckpointData {
         target: after,
         dest,
-        total_bytes,
         ae_regions: slice_ref,
         c_regions: regions,
     })
@@ -382,16 +378,6 @@ fn deref_region<'tcx>(
     }
 
     place
-}
-
-fn validate_payload_size(buffer_size: u64, total_bytes: u64) -> Result<(), String> {
-    if total_bytes > buffer_size {
-        return Err(format!(
-            "Payload size of {} exceeds checkpoint buffer size of {}",
-            total_bytes, buffer_size
-        ));
-    }
-    Ok(())
 }
 
 fn emit_rollback<'tcx>(

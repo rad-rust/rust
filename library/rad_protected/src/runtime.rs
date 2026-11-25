@@ -5,10 +5,6 @@ use core::task::{Context, Poll};
 #[stable(feature = "rad_protected", since = "1.95.0")]
 pub type Regions<'a> = &'a [(*mut u8, usize, bool)];
 
-#[rustc_diagnostic_item = "checkpoint_buffer_size"]
-#[allow(dead_code)]
-const BUFFER_SIZE: usize = 2048;
-
 unsafe extern "Rust" {
     fn __rad_checkpoint(site: u32, regions: Regions<'_>) -> bool;
     fn __rad_await_effects(site: u32, regions: Regions<'_>);
