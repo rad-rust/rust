@@ -8,7 +8,7 @@ pub type Regions<'a> = &'a [(*mut u8, usize, bool)];
 unsafe extern "Rust" {
     fn __rad_checkpoint(site: u32, regions: Regions<'_>) -> bool;
     fn __rad_await_effects(site: u32, regions: Regions<'_>);
-    fn __rad_restore(site: u32, checkpoint: Regions<'_>, await_effects: Regions<'_>);
+    fn __rad_restore(site: u32, regions: Regions<'_>);
     fn __rad_sync();
 }
 
@@ -30,8 +30,8 @@ impl Runtime {
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
     #[rustc_diagnostic_item = "restore"]
-    pub fn restore(site: u32, checkpoint: Regions<'_>, await_effects: Regions<'_>) {
-        unsafe { __rad_restore(site, checkpoint, await_effects) }
+    pub fn restore(site: u32, regions: Regions<'_>) {
+        unsafe { __rad_restore(site, regions) }
     }
 
     #[stable(feature = "rad_protected", since = "1.95.0")]

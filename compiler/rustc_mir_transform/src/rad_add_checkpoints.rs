@@ -183,8 +183,8 @@ fn emit_restore_site<'tcx>(
 ) -> Result<RestoreSite<'tcx>, String> {
     let checkpoint = emit_checkpoint(tcx, body, site, this, &runtime.await_effects, objects)?;
     // Without a compare checkpoint, restore the regions that this checkpoint copies
-    let c_regions = c_regions.unwrap_or(checkpoint.c_regions);
-    Ok(RestoreSite { block: checkpoint.target, regions: Some((c_regions, checkpoint.ae_regions)) })
+    let regions = c_regions.unwrap_or(checkpoint.c_regions);
+    Ok(RestoreSite { block: checkpoint.target, regions: Some(regions) })
 }
 
 fn split_at<'tcx>(_tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>, location: &Location) {
@@ -210,7 +210,6 @@ fn split_at<'tcx>(_tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>, location: &Location
 struct CheckpointData<'tcx> {
     target: BasicBlock,
     dest: Local,
-    ae_regions: Local,
     c_regions: Vec<Region<'tcx>>,
 }
 
@@ -271,12 +270,7 @@ fn emit_checkpoint<'tcx>(
         id: None,
     });
 
-    Ok(CheckpointData {
-        target: after,
-        dest,
-        ae_regions: slice_ref,
-        c_regions: regions,
-    })
+    Ok(CheckpointData { target: after, dest, c_regions: regions })
 }
 
 fn build_regions<'tcx>(
@@ -410,10 +404,9 @@ fn emit_rollback<'tcx>(
     ));
 
     // TODO: `restore_site` is the one before this `.await` in program order, so after a loop back
-    // edge or a skipped branch `ae_regions` is a stack local from an earlier poll or was never
-    // written; fix it with the switch on the restore site in `previous_variant`
-    if let Some((c_regions, ae_regions)) = restore_site.regions {
-        let (slice_ref, stmts) = build_regions(tcx, body, &c_regions);
+    // edge or a skipped branch; fix it with the switch on the restore site in `previous_variant`
+    if let Some(regions) = restore_site.regions {
+        let (slice_ref, stmts) = build_regions(tcx, body, &regions);
 
         let dest = body.local_decls.push(LocalDecl::new(tcx.types.unit, span));
         let site_arg = Operand::const_from_scalar(
@@ -426,7 +419,6 @@ fn emit_rollback<'tcx>(
         let args: Box<[Spanned<Operand<'tcx>>]> = Box::new([
             Spanned { node: site_arg, span },
             Spanned { node: Operand::Move(slice_ref.into()), span },
-            Spanned { node: Operand::Move(ae_regions.into()), span },
         ]);
 
         let blocks = body.basic_blocks_mut();
