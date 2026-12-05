@@ -87,12 +87,29 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
             match object {
                 CheckpointObject::Discriminant => {}
 
-                CheckpointObject::Saved(field, slot) => {
+                CheckpointObject::Saved(_, slot) => {
+                    // A PSRAM write after an `.await` or a rollback can write to a Place that doesn't
+                    // exist, so we need to search all variants to find the correct slot for it
+                    let state = self.site.state;
+                    let found = std::iter::once(state)
+                        .chain(layout.variant_fields.indices())
+                        .find_map(|variant| {
+                            let fields = layout.variant_fields[variant].iter_enumerated();
+                            let (field, _) = fields.into_iter().find(|&(_, &s)| s == slot)?;
+                            Some((variant, field))
+                        });
+                    let Some((variant, field)) = found else {
+                        Logger::error(&format!(
+                            "state {}: no variant stores slot {slot:?}",
+                            state.as_usize()
+                        ));
+                        continue;
+                    };
                     let ty = layout.field_tys[slot].ty;
                     self.head_ty = Some(ty);
 
                     let place = this.project_deeper(
-                        &[PlaceElem::Downcast(None, self.site.state), PlaceElem::Field(field, ty)],
+                        &[PlaceElem::Downcast(None, variant), PlaceElem::Field(field, ty)],
                         self.tcx,
                     );
                     self.regions(place, ty, deep, 0);
@@ -109,6 +126,12 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
                         self.head_ty = Some(ty);
                         self.field(this, field, ty, deep, 0);
                     }
+                }
+
+                CheckpointObject::Stack(local) => {
+                    let ty = self.body.local_decls[local].ty;
+                    self.head_ty = Some(ty);
+                    self.regions(local.into(), ty, deep, 0);
                 }
 
                 CheckpointObject::Outside => {}

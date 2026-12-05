@@ -270,8 +270,15 @@ fn emit_await<'tcx>(
             IntervalStart::Await(index) => restore_sites[index + 1],
         };
 
-        let arm =
-            body.basic_blocks_mut().push(BasicBlockData::new(Some(goto(restore_site)), false));
+        let mut arm = BasicBlockData::new(Some(goto(restore_site)), false);
+        for &(object, _) in &plan.restore_writes {
+            if let CheckpointObject::Stack(local) = object {
+                // We need to keep the local alive so we can restore to it
+                arm.statements.push(Statement::new(source_info, StatementKind::StorageLive(local)));
+            }
+        }
+
+        let arm = body.basic_blocks_mut().push(arm);
         emit_regions_call(
             tcx,
             body,
@@ -279,7 +286,7 @@ fn emit_await<'tcx>(
             this,
             &runtime.restore,
             state,
-            &plan.interval_writes,
+            &plan.restore_writes,
         )?;
         rollbacks.push((state.as_u32().into(), arm));
     }
