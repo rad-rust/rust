@@ -2,8 +2,15 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
-use crate::checkpoint::{self, Regions};
-use crate::hal;
+#[stable(feature = "rad_protected", since = "1.95.0")]
+pub type Regions<'a> = &'a [(*mut u8, usize, bool)];
+
+unsafe extern "Rust" {
+    fn __rad_checkpoint(site: u32, regions: Regions<'_>) -> bool;
+    fn __rad_await_effects(site: u32, regions: Regions<'_>);
+    fn __rad_restore(site: u32, regions: Regions<'_>);
+    fn __rad_sync();
+}
 
 #[stable(feature = "rad_protected", since = "1.95.0")]
 pub struct Runtime;
@@ -12,19 +19,19 @@ impl Runtime {
     #[stable(feature = "rad_protected", since = "1.95.0")]
     #[rustc_diagnostic_item = "checkpoint"]
     pub fn checkpoint(site: u32, regions: Regions<'_>) -> bool {
-        checkpoint::checkpoint(site, regions)
+        unsafe { __rad_checkpoint(site, regions) }
     }
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
     #[rustc_diagnostic_item = "await_effects"]
     pub fn await_effects(site: u32, regions: Regions<'_>) {
-        checkpoint::snapshot(site, regions);
+        unsafe { __rad_await_effects(site, regions) }
     }
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
     #[rustc_diagnostic_item = "restore"]
-    pub fn restore(site: u32, future: *mut u8, size: usize) {
-        checkpoint::restore(site, future, size);
+    pub fn restore(site: u32, regions: Regions<'_>) {
+        unsafe { __rad_restore(site, regions) }
     }
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
@@ -35,18 +42,8 @@ impl Runtime {
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
     pub fn sync() {
-        checkpoint::sync();
+        unsafe { __rad_sync() }
     }
-}
-
-#[stable(feature = "rad_protected", since = "1.95.0")]
-pub fn init_runtime(
-    write: fn(&[u8]),
-    core_num: fn() -> u32,
-    fifo_push_blocking: fn(u32),
-    fifo_pop_blocking: fn() -> u32,
-) {
-    hal::init_hal(write, core_num, fifo_push_blocking, fifo_pop_blocking);
 }
 
 #[stable(feature = "rad_protected", since = "1.95.0")]

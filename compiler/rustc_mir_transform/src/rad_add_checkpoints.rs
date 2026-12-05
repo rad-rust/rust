@@ -1,7 +1,7 @@
 //! Inserts the plan `RadWriteSets` planned. Runs after `StateTransform`, which has turned
 //! each suspension into a write of the coroutine's state followed by a return.
 
-use rustc_attr_ir::lang_items::LangItem;
+use rustc_abi::VariantIdx;
 use rustc_data_structures::thin_vec::ThinVec;
 use rustc_index::IndexVec;
 use rustc_middle::mir::interpret::Scalar;
@@ -232,9 +232,9 @@ fn emit_await<'tcx>(
             site.new_block(arm),
             this,
             &runtime.checkpoint,
+            site.state,
             &plan.interval_writes,
         )?;
-        validate_payload_size(runtime.buffer_size, compare_call.total_bytes)?;
 
         let verdict = Rvalue::Use(Operand::Move(compare_call.dest.into()), WithRetag::No);
         let verdict = StatementKind::Assign(Box::new((ok.into(), verdict)));
@@ -243,7 +243,7 @@ fn emit_await<'tcx>(
             .insert(0, Statement::new(source_info, verdict));
 
         compares.push((from.state().as_u32().into(), arm));
-        intervals.push(from);
+        intervals.push((from, plan));
     }
 
     // Read the state once, so that the rollback picks the same interval as the compare
@@ -261,59 +261,26 @@ fn emit_await<'tcx>(
         id: None,
     });
 
-    // Make the rollback block with the runtime call including the entire future
+    // Make the rollback block that calls the restore runtime function
     let mut rollbacks = Vec::new();
-    for from in intervals {
+    for (from, plan) in intervals {
         let state = from.state();
         let restore_site = match from {
             IntervalStart::Entry => restore_sites[0],
             IntervalStart::Await(index) => restore_sites[index + 1],
         };
 
-        let state_arg =
-            Operand::const_from_scalar(tcx, tcx.types.u32, Scalar::from_u32(state.as_u32()), span);
-
-        // Pass the address of the future, which is only known when the task runs
-        let future_ty = this.ty(&body.local_decls, tcx).ty;
-        let u8_ptr = Ty::new_ptr(tcx, tcx.types.u8, Mutability::Mut);
-        let raw = body.local_decls.push(LocalDecl::new(Ty::new_mut_ptr(tcx, future_ty), span));
-        let future = body.local_decls.push(LocalDecl::new(u8_ptr, span));
-        let take_raw = Rvalue::RawPtr(RawPtrKind::Mut, this);
-        let cast = Rvalue::Cast(CastKind::PtrToPtr, Operand::Move(raw.into()), u8_ptr);
-        let stmts = vec![
-            Statement::new(source_info, StatementKind::Assign(Box::new((raw.into(), take_raw)))),
-            Statement::new(source_info, StatementKind::Assign(Box::new((future.into(), cast)))),
-        ];
-
-        // Leave the size to codegen, since the layout of the future depends on this body
-        let size_of = tcx.require_lang_item(LangItem::SizeOf, span);
-        let size = Operand::unevaluated_constant(tcx, size_of, &[future_ty.into()], span);
-
-        let args: Box<[Spanned<Operand<'tcx>>]> = Box::new([
-            Spanned { node: state_arg, span },
-            Spanned { node: Operand::Move(future.into()), span },
-            Spanned { node: size, span },
-        ]);
-
-        // Emit the restore that puts back the committed bytes, then jump to the restore site
-        let dest = body.local_decls.push(LocalDecl::new(tcx.types.unit, span));
-        let arm = body.basic_blocks_mut().push(BasicBlockData::new_stmts(
-            stmts,
-            Some(Terminator {
-                source_info,
-                kind: TerminatorKind::Call {
-                    func: Operand::function_handle(tcx, runtime.restore, &[], span),
-                    args,
-                    destination: dest.into(),
-                    target: Some(restore_site),
-                    unwind: UnwindAction::Continue,
-                    call_source: CallSource::Misc,
-                    fn_span: span,
-                },
-                id: None,
-            }),
-            false,
-        ));
+        let arm =
+            body.basic_blocks_mut().push(BasicBlockData::new(Some(goto(restore_site)), false));
+        emit_regions_call(
+            tcx,
+            body,
+            site.new_block(arm),
+            this,
+            &runtime.restore,
+            state,
+            &plan.interval_writes,
+        )?;
         rollbacks.push((state.as_u32().into(), arm));
     }
 
@@ -354,8 +321,8 @@ fn emit_restore_site<'tcx>(
     runtime: &RuntimeItems<'tcx>,
     objects: &[(CheckpointObject, Depth)],
 ) -> Result<BasicBlock, String> {
-    let commit_call = emit_regions_call(tcx, body, site, this, &runtime.await_effects, objects)?;
-    validate_payload_size(runtime.buffer_size, commit_call.total_bytes)?;
+    let commit_call =
+        emit_regions_call(tcx, body, site, this, &runtime.await_effects, site.state, objects)?;
 
     // Mark this site as the last one that ran, even when the `.await` did not suspend
     let mark = StatementKind::SetDiscriminant { place: Box::new(this), variant_index: site.state };
@@ -389,7 +356,6 @@ fn split_at<'tcx>(_tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>, location: &Location
 struct RegionsCall {
     target: BasicBlock,
     dest: Local,
-    total_bytes: u64,
 }
 
 fn emit_regions_call<'tcx>(
@@ -398,6 +364,7 @@ fn emit_regions_call<'tcx>(
     site: SuspendSite,
     this: Place<'tcx>,
     func: &RegionsFn<'tcx>,
+    state: VariantIdx,
     objects: &[(CheckpointObject, Depth)],
 ) -> Result<RegionsCall, String> {
     let span = body.span;
@@ -420,7 +387,7 @@ fn emit_regions_call<'tcx>(
 
     let dest = body.local_decls.push(LocalDecl::new(func.ret_ty, span));
     let site_arg =
-        Operand::const_from_scalar(tcx, tcx.types.u32, Scalar::from_u32(site.state.as_u32()), span);
+        Operand::const_from_scalar(tcx, tcx.types.u32, Scalar::from_u32(state.as_u32()), span);
 
     let args: Box<[Spanned<Operand<'tcx>>]> = Box::new([
         Spanned { node: site_arg, span },
@@ -445,7 +412,7 @@ fn emit_regions_call<'tcx>(
         id: None,
     });
 
-    Ok(RegionsCall { target: after, dest, total_bytes })
+    Ok(RegionsCall { target: after, dest })
 }
 
 fn build_regions<'tcx>(
@@ -547,14 +514,4 @@ fn deref_region<'tcx>(
     }
 
     place
-}
-
-fn validate_payload_size(buffer_size: u64, total_bytes: u64) -> Result<(), String> {
-    if total_bytes > buffer_size {
-        return Err(format!(
-            "Payload size of {} exceeds checkpoint buffer size of {}",
-            total_bytes, buffer_size
-        ));
-    }
-    Ok(())
 }
