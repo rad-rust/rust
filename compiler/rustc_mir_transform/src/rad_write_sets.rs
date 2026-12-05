@@ -222,6 +222,8 @@ struct AwaitPlan<'tcx> {
 struct IntervalPlan<'tcx> {
     from: IntervalStart,
     write_set: WriteSet<'tcx>,
+    /// Stuff that a rollback restores, including state from an `.await`
+    restore_set: WriteSet<'tcx>,
 }
 
 /// The write set of one checkpoint: the writes in the code it covers and what it must copy
@@ -272,6 +274,7 @@ impl CheckpointPlan<'_> {
             for interval in &plan.intervals {
                 let checkpoints = AwaitCheckpoints {
                     interval_writes: list(&interval.write_set),
+                    restore_writes: list(&interval.restore_set),
                     effects: list(&plan.effects),
                     loop_head: loop_head_id(plan.loop_head)?,
                     ends: locs_to_ids(&plan.ends)?,
@@ -349,9 +352,8 @@ fn analyze<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<CheckpointPlan<
 
     let awaits = awaits
         .iter()
-        .zip(live_after)
         .enumerate()
-        .map(|(index, (awaited, live))| analysis.await_plan(index, awaited, live))
+        .map(|(index, awaited)| analysis.await_plan(index, awaited, &live_after))
         .collect();
     Some(CheckpointPlan { loans, upvars, awaits })
 }
@@ -376,7 +378,7 @@ impl<'tcx> Analysis<'_, 'tcx> {
         &self,
         index: usize,
         awaited: &Await,
-        live: DenseBitSet<Local>,
+        live_after: &[DenseBitSet<Local>],
     ) -> AwaitPlan<'tcx> {
         let body = self.body;
 
@@ -446,8 +448,26 @@ impl<'tcx> Analysis<'_, 'tcx> {
                             .filter(|succ| !self.end_of.contains_key(succ)),
                     );
                 }
-                let saved = saved_at(body, &self.liveness, index);
-                IntervalPlan { from, write_set: self.write_set(&code, saved, &no_pending) }
+
+                // Find the locals live across the Yield of the to `.await`
+                let mut saved = DenseBitSet::new_empty(body.local_decls.len());
+                for (saved_local, local) in self.liveness.saved_locals.iter_enumerated() {
+                    if self.liveness.live_locals_at_suspension_points[index].contains(saved_local) {
+                        saved.insert(local);
+                    }
+                }
+                let write_set = self.write_set(&code, saved, &no_pending);
+
+                // Find which locals are live at the rollback of the from `.await`
+                let (saved, pending) = match from {
+                    IntervalStart::Entry => {
+                        let none = || DenseBitSet::new_empty(body.local_decls.len());
+                        (none(), none())
+                    }
+                    IntervalStart::Await(earlier) => self.split_saved(&live_after[earlier]),
+                };
+                let restore_set = self.write_set(&code, saved, &pending);
+                IntervalPlan { from, write_set, restore_set }
             })
             .collect();
 
@@ -464,16 +484,7 @@ impl<'tcx> Analysis<'_, 'tcx> {
                     .map(|statement_index| Location { block: end.block, statement_index }),
             );
         }
-        // Only locals that some `Yield` stores have a slot in the future yet
-        let mut saved = live.clone();
-        let mut pending = live;
-        for local in saved.clone().iter() {
-            if self.liveness.saved_locals.get(local).is_some() {
-                pending.remove(local);
-            } else {
-                saved.remove(local);
-            }
-        }
+        let (saved, pending) = self.split_saved(&live_after[index]);
         let effects = self.write_set(&code, saved, &pending);
 
         let predecessors = body.basic_blocks.predecessors();
@@ -498,6 +509,21 @@ impl<'tcx> Analysis<'_, 'tcx> {
             pending,
             loop_head,
         }
+    }
+
+    /// Split `live` into the locals that some `Yield` stores in the future and locals that exist only
+    /// in the `poll` frame
+    fn split_saved(&self, live: &DenseBitSet<Local>) -> (DenseBitSet<Local>, DenseBitSet<Local>) {
+        let mut saved = DenseBitSet::new_empty(live.domain_size());
+        let mut pending = DenseBitSet::new_empty(live.domain_size());
+        for local in live.iter() {
+            if self.liveness.saved_locals.get(local).is_some() {
+                saved.insert(local);
+            } else {
+                pending.insert(local);
+            }
+        }
+        (saved, pending)
     }
 
     /// Find what the checkpoint covering `code` must copy, given the locals `saved` in the future
@@ -534,6 +560,10 @@ impl<'tcx> Analysis<'_, 'tcx> {
             {
                 match self.object(place, &saved) {
                     Some(object) => record(&mut objects, object, Depth::Shallow),
+                    // Commit the `.await` output since a rollback jumps back after it is written
+                    None if pending.contains(place.local) => {
+                        record(&mut objects, CheckpointObject::Stack(place.local), Depth::Shallow)
+                    }
                     // Drop glue can write through the references the dropped local holds, even
                     // when the local itself isn't needed after the checkpoint
                     None if context == MutatingUseContext::Drop => {}
@@ -1003,6 +1033,7 @@ fn print<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, plan: &CheckpointPlan<'tcx>
             };
             eprintln!("    before, since {start}:");
             print_write_set(tcx, body, plan.loans, &interval.write_set);
+            eprintln!("      restore: {:?}", interval.restore_set.objects);
         }
 
         eprintln!("    effects, until {:?}:", awaited.ends);
@@ -1197,17 +1228,6 @@ impl<'tcx> Targets<'tcx> {
             Some(_) => self.outside = self.outside.max(Some(OutsideKind::Unknown)),
         }
     }
-}
-
-/// The locals at the `index`th checkpoint
-fn saved_at(body: &Body<'_>, liveness: &LivenessInfo, index: usize) -> DenseBitSet<Local> {
-    let mut saved = DenseBitSet::new_empty(body.local_decls.len());
-    for (saved_local, local) in liveness.saved_locals.iter_enumerated() {
-        if liveness.live_locals_at_suspension_points[index].contains(saved_local) {
-            saved.insert(local);
-        }
-    }
-    saved
 }
 
 /// What an instruction in a segment does to memory

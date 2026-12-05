@@ -213,6 +213,8 @@ pub struct CheckpointTable {
 pub struct AwaitCheckpoints {
     /// Values written to from the start of the interval to the start of the current `.await`
     pub interval_writes: Vec<(CheckpointObject, Depth)>,
+    /// Live values written at interval start which a rollback needs to restore
+    pub restore_writes: Vec<(CheckpointObject, Depth)>,
     /// The side effects of the `.await` call
     pub effects: Vec<(CheckpointObject, Depth)>,
     /// The statement Id of the terminator of the basic block the leads into the polling loop
@@ -262,6 +264,8 @@ pub enum CheckpointObject {
     Saved(FieldIdx, CoroutineSavedLocal),
     /// A captured upvar (an argument of the async fn), or all of them if the field is unknown
     Upvar(Option<FieldIdx>),
+    /// A local in the `poll` frame that is live after an `.await` but not stored in the future
+    Stack(Local),
     /// Memory outside the future, reached through a reference
     Outside,
 }
