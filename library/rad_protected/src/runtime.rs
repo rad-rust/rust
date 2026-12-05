@@ -35,6 +35,12 @@ impl Runtime {
     }
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
+    #[rustc_diagnostic_item = "bad_state"]
+    pub fn bad_state(site: u32) -> ! {
+        panic!("no restore site matches the coroutine state at checkpoint site {site}");
+    }
+
+    #[stable(feature = "rad_protected", since = "1.95.0")]
     pub fn sync() {
         unsafe { __rad_sync() }
     }
