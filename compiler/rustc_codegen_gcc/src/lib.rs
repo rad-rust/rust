@@ -69,10 +69,10 @@ mod type_of;
 
 use std::any::Any;
 use std::ffi::CString;
-use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{env, fs};
 
 #[cfg(feature = "master")]
 use gccjit::TargetInfo;
@@ -83,16 +83,16 @@ use rustc_codegen_ssa::back::write::{
     CodegenContext, FatLtoInput, ModuleConfig, SharedEmitter, TargetMachineFactoryFn, ThinLtoInput,
 };
 use rustc_codegen_ssa::base::codegen_crate;
-use rustc_codegen_ssa::target_features::internal_target_features;
+use rustc_codegen_ssa::target_features::{self, internal_target_features};
 use rustc_codegen_ssa::traits::{CodegenBackend, ExtraBackendMethods, WriteBackendMethods};
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleCodegen, TargetConfig};
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_data_structures::sync::IntoDynSyncSend;
 use rustc_errors::{DiagCtxt, DiagCtxtHandle};
-use rustc_middle::dep_graph::{WorkProduct, WorkProductMap};
+use rustc_middle::dep_graph::{BorrowedIncrCompSession, IncrCompSession, WorkProduct};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{OptLevel, OutputFilenames};
-use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
+use rustc_session::{CodegenBackendInit, EarlySession, Session};
 use rustc_span::{Symbol, sym};
 use rustc_target::spec::{RelocModel, TargetTuple};
 use tempfile::TempDir;
@@ -139,6 +139,7 @@ type SharedTargetInfo = Arc<IntoDynSyncSend<TargetInfo>>;
 
 #[derive(Clone)]
 pub struct BackendConfig {
+    /// Target info computed with the "base" target features, *without* `-Ctarget-feature`.
     target_info: SharedTargetInfo,
     lto_supported: bool,
 }
@@ -183,7 +184,7 @@ impl CodegenBackend for GccCodegenBackend {
         "gcc"
     }
 
-    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
+    fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
         fn file_paths(sysroot_path: &Path, sess: &EarlySession) -> Vec<PathBuf> {
             let rustlib_path = rustc_target::relative_target_rustlib_path(
                 sysroot_path,
@@ -198,34 +199,49 @@ impl CodegenBackend for GccCodegenBackend {
                     lib_path.join(sess.target.llvm_target.as_ref()).join("libgccjit.so");
                 paths.push(llvm_target_path);
             }
+
             paths
         }
 
-        let global_backend_features = gcc_util::global_gcc_features(sess);
-
-        // We use all_paths() instead of only path() in case the path specified by --sysroot is
-        // invalid.
-        // This is the case for instance in Rust for Linux where they specify --sysroot=/dev/null.
-        'sysroot: for path in sess.opts.sysroot.all_paths() {
-            for libgccjit_target_lib_file in file_paths(path, sess) {
-                if let Ok(true) = fs::exists(&libgccjit_target_lib_file) {
-                    load_libgccjit_if_needed(&libgccjit_target_lib_file);
-                    break 'sysroot;
-                }
+        // If the user sets the CG_GCCJIT_LIBRARY_PATH environment variable, then we'll load the
+        // library from there or panic if we can't find or load it.
+        if let Ok(custom_path) = env::var("CG_GCCJIT_LIBRARY_PATH").as_deref() {
+            if let Ok(true) = fs::exists(custom_path) {
+                load_libgccjit_if_needed(&PathBuf::from(custom_path));
             }
-        }
 
-        if !gccjit::is_loaded() {
-            let mut paths = vec![];
-            for path in sess.opts.sysroot.all_paths() {
+            if !gccjit::is_loaded() {
+                panic!("Could not load gccjit from CG_GCCJIT_LIBRARY_PATH: {}", custom_path);
+            }
+        } else {
+            // We use all_paths() instead of only path() in case the path specified by --sysroot is
+            // invalid.
+            // This is the case for instance in Rust for Linux where they specify --sysroot=/dev/null.
+            'sysroot: for path in sess.opts.sysroot.all_paths() {
                 for libgccjit_target_lib_file in file_paths(path, sess) {
-                    paths.push(libgccjit_target_lib_file);
+                    if let Ok(true) = fs::exists(&libgccjit_target_lib_file) {
+                        load_libgccjit_if_needed(&libgccjit_target_lib_file);
+                        break 'sysroot;
+                    }
                 }
             }
 
-            paths.dedup();
-            panic!("Could not load libgccjit.so. Attempted paths: {:#?}", paths);
+            if !gccjit::is_loaded() {
+                let mut paths = vec![];
+
+                for path in sess.opts.sysroot.all_paths() {
+                    for libgccjit_target_lib_file in file_paths(path, sess) {
+                        paths.push(libgccjit_target_lib_file);
+                    }
+                }
+
+                paths.dedup();
+                panic!("Could not load libgccjit.so. Attempted paths: {:#?}", paths);
+            }
         }
+
+        // Get GCC features *without* `-Ctarget-feature`.
+        let mut global_backend_features = gcc_util::base_gcc_features(sess);
 
         #[cfg(feature = "master")]
         {
@@ -234,10 +250,19 @@ impl CodegenBackend for GccCodegenBackend {
             let target_cpu = target_cpu(sess);
 
             // Get the second TargetInfo with the correct CPU features by setting the arch.
+            // This is used to populate `cfg(target_feature)`, so we only include the base
+            // backend feature here, matching the LLVM backend.
             let context = Context::default();
             if target_cpu != "generic" {
                 context.add_command_line_option(format!("-march={}", target_cpu));
             }
+            gcc_util::add_target_info_feature_options(
+                &context,
+                &sess.target.arch,
+                &global_backend_features,
+            );
+            // libgccjit always passes -fPIC, which some targets reject (e.g. MIPS without -mabicalls).
+            gcc_util::add_pic_option(&context, sess.relocation_model());
 
             self.config = Some(BackendConfig {
                 target_info: Arc::new(IntoDynSyncSend(context.get_target_info())),
@@ -251,6 +276,7 @@ impl CodegenBackend for GccCodegenBackend {
             let temp_file = temp_dir.keep().join("result.asm");
             let check_context = Context::default();
             check_context.set_print_errors_to_stderr(false);
+            gcc_util::add_pic_option(&check_context, sess.relocation_model());
             let _int128_ty = check_context.new_c_type(CType::UInt128t);
             // NOTE: we cannot just call compile() as this would require other files than libgccjit.so.
             check_context.compile_to_file(
@@ -265,12 +291,20 @@ impl CodegenBackend for GccCodegenBackend {
             });
         }
 
-        CodegenBackendInit {
+        // Add `-Ctarget-feature`. This will later be picked up by `new_context` and `from_fn_attrs`.
+        target_features::flag_to_backend_features(
+            sess,
+            gcc_util::extend_with_gcc_features_for_rust_feature(sess, &mut global_backend_features),
+        );
+
+        let init = CodegenBackendInit {
             global_backend_features,
-            replaced_intrinsics: vec![],
-            fallback_intrinsics: vec![sym::type_id_eq],
+            replaced_rustc_intrinsics: vec![],
+            fallback_rustc_intrinsics: vec![sym::type_id_eq],
             thin_lto_supported: false,
-        }
+        };
+
+        (init, target_config(sess, &self.config().target_info))
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
@@ -287,18 +321,14 @@ impl CodegenBackend for GccCodegenBackend {
         &self,
         ongoing_codegen: Box<dyn Any>,
         sess: &Session,
-        incr_comp_session: Option<&IncrCompSession>,
+        incr_comp_session: Option<&mut IncrCompSession>,
         _outputs: &OutputFilenames,
         crate_info: &CrateInfo,
-    ) -> (CompiledModules, WorkProductMap) {
+    ) -> CompiledModules {
         ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<GccCodegenBackend>>()
             .expect("Expected GccCodegenBackend's OngoingCodegen, found Box<Any>")
             .join(sess, incr_comp_session, crate_info)
-    }
-
-    fn target_config(&self, sess: &EarlySession) -> TargetConfig {
-        target_config(sess, &self.config().target_info)
     }
 }
 
@@ -386,11 +416,7 @@ impl WriteBackendMethods for GccCodegenBackend {
         false
     }
 
-    fn target_machine_factory(
-        &self,
-        _sess: &Session,
-        _opt_level: OptLevel,
-    ) -> TargetMachineFactoryFn<Self> {
+    fn target_machine_factory(&self, _sess: &Session) -> TargetMachineFactoryFn<Self> {
         // FIXME(antoyo): set opt level.
         Arc::new(|_, _| ())
     }
@@ -411,6 +437,7 @@ impl WriteBackendMethods for GccCodegenBackend {
     fn run_thin_lto(
         _cgcx: &CodegenContext,
         _prof: &SelfProfilerRef,
+        _incr_comp_session: Option<&BorrowedIncrCompSession>,
         _dcx: DiagCtxtHandle<'_>,
         // FIXME(bjorn3): Limit LTO exports to these symbols
         _exported_symbols_for_lto: &[String],
@@ -478,6 +505,7 @@ fn to_gcc_opt_level(optlevel: Option<OptLevel>) -> OptimizationLevel {
 
 /// Returns the features that should be set in `cfg(target_feature)`.
 fn target_config(sess: &EarlySession, target_info: &SharedTargetInfo) -> TargetConfig {
+    // Compute Rust features from backend features. This also adds `-Ctarget-feature`.
     let internal_target_features = internal_target_features(
         sess,
         |feature| to_gcc_features(&sess.target, feature),

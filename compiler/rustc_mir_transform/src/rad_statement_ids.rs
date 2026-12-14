@@ -72,7 +72,7 @@ impl<'tcx> crate::MirPass<'tcx> for RadStatementIds {
             for statement in &mut data.statements {
                 statement.id = ids.next();
             }
-            data.terminator_mut().id = ids.next();
+            data.terminator.id = ids.next();
         }
     }
 }
@@ -160,7 +160,7 @@ pub(super) fn id_label(body: &Body<'_>, location: Location) -> String {
 pub(super) fn repeated_ids(body: &Body<'_>) -> (usize, usize) {
     let mut carriers: FxIndexMap<StatementId, (usize, bool)> = FxIndexMap::default();
     for data in body.basic_blocks.iter() {
-        let terminator = data.terminator();
+        let terminator = &data.terminator;
         let elaborated = matches!(
             terminator.kind,
             TerminatorKind::Drop { .. } | TerminatorKind::Call { .. } | TerminatorKind::Goto { .. }
@@ -196,7 +196,7 @@ pub(super) fn unnumbered(body: &Body<'_>) -> Vec<Location> {
                 locations.push(Location { block, statement_index });
             }
         }
-        if data.terminator().id.is_none() {
+        if data.terminator.id.is_none() {
             locations.push(body.terminator_loc(block));
         }
     }

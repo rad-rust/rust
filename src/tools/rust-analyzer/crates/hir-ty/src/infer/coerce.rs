@@ -39,6 +39,7 @@ use std::ops::ControlFlow;
 
 use hir_def::{
     CallableDefId, TraitId, attrs::AttrFlags, hir::ExprId, signatures::FunctionSignature,
+    upvars::upvars_mentioned,
 };
 use rustc_ast_ir::Mutability;
 use rustc_type_ir::{
@@ -70,7 +71,6 @@ use crate::{
         inspect::{InspectGoal, ProofTreeVisitor},
         obligation_ctxt::ObligationCtxt,
     },
-    upvars::upvars_mentioned,
     utils::TargetFeatureIsSafeInTarget,
 };
 
@@ -1107,35 +1107,20 @@ impl<'db> InferenceContext<'db> {
             }
         }
 
-        match coerce.commit_if_ok(|coerce| coerce.coerce(prev_ty, new_ty)) {
-            Err(_) => {
-                // Avoid giving strange errors on failed attempts.
-                if let Some(e) = first_error {
-                    Err(e)
-                } else {
-                    Err(self
-                        .table
-                        .commit_if_ok(|table| {
-                            table
-                                .infer_ctxt
-                                .at(&ObligationCause::new(new), table.param_env)
-                                .lub(prev_ty, new_ty)
-                        })
-                        .unwrap_err())
-                }
-            }
-            Ok(ok) => {
-                let (adjustments, target) = self.table.register_infer_ok(ok);
-                for &expr in exprs {
-                    self.write_expr_adj(expr, adjustments.as_slice().into());
-                }
-                debug!(
-                    "coercion::try_find_coercion_lub: was able to coerce previous type {:?} to new type {:?} ({:?})",
-                    prev_ty, new_ty, target
-                );
-                Ok(target)
-            }
+        let ok = coerce
+            .commit_if_ok(|coerce| coerce.coerce(prev_ty, new_ty))
+            // Avoid giving strange errors on failed attempts.
+            .map_err(|e| first_error.unwrap_or(e))?;
+
+        let (adjustments, target) = self.table.register_infer_ok(ok);
+        for &expr in exprs {
+            self.write_expr_adj(expr, adjustments.as_slice().into());
         }
+        debug!(
+            "coercion::try_find_coercion_lub: was able to coerce previous type {:?} to new type {:?} ({:?})",
+            prev_ty, new_ty, target
+        );
+        Ok(target)
     }
 }
 
@@ -1399,6 +1384,7 @@ impl<'db, 'exprs> CoerceMany<'db, 'exprs> {
 
                 self.final_ty = Some(icx.types.types.error);
 
+                let expression = icx.innermost_tail_expr(expression);
                 if label_expression_as_expected {
                     icx.emit_type_mismatch(expression.into(), found, expected);
                 } else {
@@ -1607,7 +1593,8 @@ fn coerce<'db>(
 fn is_capturing_closure(db: &dyn HirDatabase, closure: InternedClosureId<'_>) -> bool {
     let InternedClosure { owner, expr, .. } = closure.loc(db);
     upvars_mentioned(db, owner.expression_store_owner(db))
-        .is_some_and(|upvars| upvars.get(&expr).is_some_and(|upvars| !upvars.is_empty()))
+        .get(&expr)
+        .is_some_and(|upvars| !upvars.is_empty())
 }
 
 /// Recursively visit goals to decide whether an unsizing is possible.

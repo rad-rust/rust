@@ -1,13 +1,101 @@
+use std::mem;
+
 use rustc_ast::util::parser::AssocOp;
-use rustc_ast::{BinOpKind, Expr, ExprKind, token};
+use rustc_ast::{BinOpKind, Expr, ExprKind, UnOp, token};
 use rustc_ast_pretty::pprust;
 use rustc_errors::{Applicability, Diag, PResult};
 use rustc_span::{Span, Spanned, respan, sym};
 
-use crate::parser::Parser;
+use crate::parser::{AttrWrapper, Parser, SeqSep, token_descr};
 use crate::{diagnostics, exp};
 
 impl<'a> Parser<'a> {
+    /// Recover from numeric literals with leading plus as found in many C-style languages.
+    pub(super) fn recover_from_leading_plus_on_expr_lit(
+        &mut self,
+        lo: Span,
+    ) -> PResult<'a, Box<Expr>> {
+        let mut err = diagnostics::LeadingPlusNotSupported {
+            span: lo,
+            remove_plus: None,
+            add_parentheses: None,
+        };
+        // A block on the LHS might have been intended to be an expression instead.
+        if let Some(sp) = self.psess.complete_stmt_exprs_before_bin_op_lookalike.borrow().get(&lo) {
+            err.add_parentheses = Some(diagnostics::ExprParenthesesNeeded::surrounding(*sp));
+        } else {
+            err.remove_plus = Some(lo);
+        }
+        self.dcx().emit_err(err);
+
+        self.bump(); // `+`
+        self.parse_expr_prefix_common(lo).map(|(_, expr)| expr)
+    }
+
+    pub(super) fn is_mistaken_alpha_logic_un_op(&self) -> bool {
+        self.may_recover()
+            && self.token.is_ident_named(sym::not)
+            && self.look_ahead(1, |t: &token::Token| match t.uninterpolate().kind {
+                // These tokens can start an expression after `!`, but
+                // can't continue an expression after an ident
+                token::Ident(name, kind) => token::ident_can_begin_expr(name, t.span, kind),
+                token::Literal(..) | token::Pound => true,
+                _ => t.is_metavar_expr(),
+            })
+    }
+
+    /// Recover from alphabetic logic operator `not` as found in e.g., Python.
+    pub(super) fn recover_from_alpha_logic_un_op(
+        &mut self,
+        lo: Span,
+    ) -> PResult<'a, (Span, ExprKind)> {
+        let negated_token = self.look_ahead(1, |t| *t);
+
+        let sub_diag = if negated_token.is_numeric_lit() {
+            diagnostics::NotAsNegationOperatorSub::SuggestNotBitwise
+        } else if negated_token.is_bool_lit() {
+            diagnostics::NotAsNegationOperatorSub::SuggestNotLogical
+        } else {
+            diagnostics::NotAsNegationOperatorSub::SuggestNotDefault
+        };
+
+        self.dcx().emit_err(crate::diagnostics::NotAsNegationOperator {
+            negated: negated_token.span,
+            negated_desc: token_descr(&negated_token),
+            // Span the `not` plus trailing whitespace to avoid
+            // trailing whitespace after the `!` in our suggestion
+            sub: sub_diag(
+                self.psess.source_map().span_until_non_whitespace(lo.to(negated_token.span)),
+            ),
+        });
+
+        self.parse_expr_unary(lo, UnOp::Not)
+    }
+
+    /// Recover from bitwise negation operator `~` as found in many C-style languages.
+    pub(super) fn recover_from_tilde_bitwise_neg_op(
+        &mut self,
+        lo: Span,
+    ) -> PResult<'a, (Span, ExprKind)> {
+        self.dcx().emit_err(diagnostics::TildeAsUnaryOperator(lo));
+        self.parse_expr_unary(lo, UnOp::Not)
+    }
+
+    /// Recover from arrow operators as found in C like `ptr->field`.
+    pub(super) fn recover_from_c_arrow_op(
+        &mut self,
+        lo: Span,
+        base: &mut Box<Expr>,
+    ) -> Option<PResult<'a, Box<Expr>>> {
+        if self.may_recover() && self.eat_noexpect(&token::RArrow) {
+            let guar =
+                self.dcx().emit_err(diagnostics::ExprRArrowCall { span: self.prev_token.span });
+            let base = mem::replace(base, self.mk_expr_err(base.span, guar));
+            return Some(self.parse_dot_suffix_expr(lo, base));
+        }
+        None
+    }
+
     /// Recover from a binary operator after complete statement expression as in `{ 4 } / 2`.
     pub(super) fn recover_from_bin_op_after_complete_stmt_expr(&self, lhs: &Expr) -> bool {
         use BinOpKind::*;
@@ -54,7 +142,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Recover from alphabetic logic operators `and` and `or` as found in e.g., Python and PHP.
-    pub(super) fn recover_from_alpha_logic_op(&self) -> Option<Spanned<AssocOp>> {
+    pub(super) fn recover_from_alpha_logic_bin_op(&self) -> Option<Spanned<AssocOp>> {
         if self.may_recover()
             && let Some(ident) = self.token.non_raw_ident()
         {
@@ -146,6 +234,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Recover from prefix increment operator `++` as found in many C-style languages.
+    pub(super) fn recover_from_prefix_inc_op(
+        &mut self,
+        attrs: AttrWrapper,
+    ) -> PResult<'a, Box<Expr>> {
+        let starts_stmt = self.prev_token == token::Semi || self.prev_token == token::CloseBrace;
+        let pre_span = self.token.span.to(self.look_ahead(1, |t| t.span));
+        // Eat both `+`s.
+        self.bump();
+        self.bump();
+
+        let operand = self.parse_expr_dot_or_call(attrs)?;
+
+        Err(self.report_inc_dec_op(
+            &operand,
+            starts_stmt,
+            IncOrDec::Inc,
+            UnaryFixity::Pre,
+            pre_span,
+        ))
+    }
+
     /// Recover from postfix increment operator `++` as found in many C-style languages.
     pub(super) fn recover_from_postfix_inc_op(
         &mut self,
@@ -182,7 +292,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Report increment operator `++` & decrement operator `--` as found in many C-style languages.
-    pub(super) fn report_inc_dec_op(
+    fn report_inc_dec_op(
         &mut self,
         base: &Expr,
         starts_stmt: bool,
@@ -291,6 +401,60 @@ impl<'a> Parser<'a> {
             Err(e) => {
                 e.cancel();
                 None
+            }
+        }
+    }
+
+    pub(super) fn recover_from_missing_semicolon_before_array(
+        &self,
+        prev_span: Span,
+        open_delim_span: Span,
+    ) -> PResult<'a, ()> {
+        if !self.may_recover()
+            || self.token != token::Comma
+            // Only make this suggestion if the `[` is not on the same line as the last token of
+            // the expression preceding it, which is a sign that it is not intended as an
+            // index expression.
+            || !self.psess.source_map().is_multiline(prev_span.until(open_delim_span))
+        {
+            return Ok(());
+        }
+
+        let mut snapshot = self.create_snapshot_for_diagnostic();
+        snapshot.bump();
+        match snapshot.parse_seq_to_before_end(
+            exp!(CloseBracket),
+            SeqSep::trailing_allowed(exp!(Comma)),
+            |p| p.parse_expr(),
+        ) {
+            Ok(_)
+                // When the close delim is `)`, `token.kind` is expected to be `token::CloseParen`,
+                // but the actual `token.kind` is `token::CloseBracket`. This is because the
+                // `token.kind` of the close delim is treated as the same as that of the open delim
+                // in `TokenTreesReader::parse_token_tree`, even if the delimiters of them are
+                // different. Therefore, `token.kind` should not be compared here.
+                if snapshot
+                    .span_to_snippet(snapshot.token.span)
+                    .is_ok_and(|snippet| snippet == "]") =>
+            {
+                // FIXME: This is way to assertive for a diagnostic with so many false positives!
+                //        Just `expect(Comma)` and modify the diagnostic with a note that says sth.
+                //        along the lines of "consider adding a `;` here if you meant the `[...]` to
+                //        denote an array instead of an index".
+                // FIXME: In most cases there certainly isn't a "missing `;`". E.g., if we're nested
+                //        in an expression like `(x[y, z])` or `match x[y, z] {}`. Requiring that
+                //        we're not under `Restriction::STMT_EXPR` isn't sufficient by the way since
+                //        we could still be part of a match arm body *and* it would prevent us from
+                //        suggesting a `;` in cases like `let x = y[z, w];`.
+                Err(self.dcx().create_err(crate::diagnostics::MissingSemicolonBeforeArray {
+                    open_delim: open_delim_span,
+                    semicolon: prev_span.shrink_to_hi(),
+                }))
+            }
+            Ok(_) => Ok(()),
+            Err(err) => {
+                err.cancel();
+                Ok(())
             }
         }
     }

@@ -1,3 +1,5 @@
+#![cfg(not(all(windows, skip_unsupported_miri_tests)))] // Miri has no net support on Windows
+
 use crate::io::ErrorKind;
 use crate::net::tests::{LOCALHOST_IP4, LOCALHOST_IP6, compare_ignore_zoneid};
 use crate::net::*;
@@ -354,6 +356,17 @@ fn ttl() {
 }
 
 #[test]
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+fn hop_limit() {
+    let hlim = 100;
+
+    let stream = t!(UdpSocket::bind(LOCALHOST_IP6));
+
+    t!(stream.set_hop_limit_v6(hlim));
+    assert_eq!(hlim, t!(stream.hop_limit_v6()));
+}
+
+#[test]
 fn set_nonblocking() {
     each_ip(&mut |socket, _| {
         let addr = t!(socket.local_addr());
@@ -379,6 +392,7 @@ fn set_nonblocking() {
 // and must be rejected rather than truncated.
 #[test]
 #[cfg(all(target_pointer_width = "64", unix))]
+#[cfg(not(skip_unsupported_miri_tests))] // read-only mmap not supported by Miri
 fn send_datagram_larger_than_c_int_max() {
     // A read-only anonymous mapping rather than a 2 GiB `Vec`: the datagram is
     // rejected before the kernel ever reads the pages, so this costs no

@@ -296,7 +296,7 @@ pub trait Visitor<'v>: Sized {
         walk_item(self, i)
     }
 
-    fn visit_body(&mut self, b: &'v Body<'v>) -> Self::Result {
+    fn visit_body(&mut self, b: &Body<'v>) -> Self::Result {
         walk_body(self, b)
     }
 
@@ -508,6 +508,9 @@ pub trait Visitor<'v>: Sized {
     fn visit_test_binder_forall(&mut self, forall: &'v TestBinderForall<'v>) -> Self::Result {
         walk_test_binder_forall(self, forall)
     }
+    fn visit_test_binder_item(&mut self, item: &'v TestBinderItem<'v>) -> Self::Result {
+        walk_test_binder_item(self, item)
+    }
     fn visit_test_binder_exists(&mut self, exists: &'v TestBinderExists<'v>) -> Self::Result {
         walk_test_binder_exists(self, exists)
     }
@@ -662,10 +665,10 @@ pub fn walk_item<'v, V: Visitor<'v>>(visitor: &mut V, item: &'v Item<'v>) -> V::
     V::Result::output()
 }
 
-pub fn walk_body<'v, V: Visitor<'v>>(visitor: &mut V, body: &'v Body<'v>) -> V::Result {
+pub fn walk_body<'v, V: Visitor<'v>>(visitor: &mut V, body: &Body<'v>) -> V::Result {
     let Body { params, value } = body;
     walk_list!(visitor, visit_param, *params);
-    visitor.visit_expr(value)
+    visitor.visit_expr(*value)
 }
 
 pub fn walk_ident<'v, V: Visitor<'v>>(visitor: &mut V, ident: Ident) -> V::Result {
@@ -687,11 +690,11 @@ pub fn walk_foreign_item<'v, V: Visitor<'v>>(
     try_visit!(visitor.visit_ident(*ident));
 
     match *kind {
-        ForeignItemKind::Fn(ref sig, param_idents, ref generics) => {
+        ForeignItemKind::Fn(ref sig, params, ref generics) => {
             try_visit!(visitor.visit_generics(generics));
             try_visit!(visitor.visit_fn_decl(sig.decl));
-            for ident in param_idents.iter().copied() {
-                visit_opt!(visitor, visit_ident, ident);
+            for param in params {
+                try_visit!(visitor.visit_param(param));
             }
         }
         ForeignItemKind::Static(ref typ, _, _) => {
@@ -1306,10 +1309,10 @@ pub fn walk_trait_item<'v, V: Visitor<'v>>(
             try_visit!(visitor.visit_ty_unambig(ty));
             visit_opt!(visitor, visit_const_item_rhs, default);
         }
-        TraitItemKind::Fn(ref sig, TraitFn::Required(param_idents)) => {
+        TraitItemKind::Fn(ref sig, TraitFn::Required(params)) => {
             try_visit!(visitor.visit_fn_decl(sig.decl));
-            for ident in param_idents.iter().copied() {
-                visit_opt!(visitor, visit_ident, ident);
+            for param in params {
+                try_visit!(visitor.visit_param(param));
             }
         }
         TraitItemKind::Fn(ref sig, TraitFn::Provided(body_id)) => {
@@ -1600,11 +1603,8 @@ pub fn walk_test_binder_body<'v, V: Visitor<'v>>(
     visitor: &mut V,
     body: &'v TestBinderBody<'v>,
 ) -> V::Result {
-    let TestBinderBody { span: _, foralls, exists, constraints, predicates } = body;
-    walk_list!(visitor, visit_test_binder_forall, *foralls);
-    walk_list!(visitor, visit_test_binder_exists, *exists);
-    try_visit!(visitor.visit_test_binder_constraint(&constraints));
-    walk_list!(visitor, visit_where_predicate, *predicates);
+    let TestBinderBody { span: _, items } = body;
+    walk_list!(visitor, visit_test_binder_item, *items);
     V::Result::output()
 }
 
@@ -1612,8 +1612,7 @@ pub fn walk_test_binder_forall<'v, V: Visitor<'v>>(
     visitor: &mut V,
     forall: &'v TestBinderForall<'v>,
 ) -> V::Result {
-    let TestBinderForall { span: _, hir_id, generics, body, assert_on_exit } = forall;
-    try_visit!(visitor.visit_id(*hir_id));
+    let TestBinderForall { span: _, generics, body, assert_on_exit } = forall;
     try_visit!(visitor.visit_generics(generics));
     try_visit!(visitor.visit_test_binder_body(body));
     if let Some(assert_on_exit) = &assert_on_exit {
@@ -1622,12 +1621,36 @@ pub fn walk_test_binder_forall<'v, V: Visitor<'v>>(
     V::Result::output()
 }
 
+pub fn walk_test_binder_item<'v, V: Visitor<'v>>(
+    visitor: &mut V,
+    item: &'v TestBinderItem<'v>,
+) -> V::Result {
+    match item {
+        TestBinderItem::Forall(forall) => {
+            try_visit!(visitor.visit_test_binder_forall(forall))
+        }
+        TestBinderItem::Exists(exist) => {
+            try_visit!(visitor.visit_test_binder_exists(exist))
+        }
+        TestBinderItem::Predicate(predicate) => {
+            try_visit!(visitor.visit_where_predicate(predicate))
+        }
+        TestBinderItem::Constraint(constraint) => {
+            try_visit!(visitor.visit_test_binder_constraint(constraint))
+        }
+        TestBinderItem::RegionEquality { lhs, rhs } => {
+            try_visit!(visitor.visit_lifetime(lhs));
+            try_visit!(visitor.visit_lifetime(rhs));
+        }
+    }
+    V::Result::output()
+}
+
 pub fn walk_test_binder_exists<'v, V: Visitor<'v>>(
     visitor: &mut V,
     exists: &'v TestBinderExists<'v>,
 ) -> V::Result {
-    let TestBinderExists { span: _, hir_id, params, body } = exists;
-    try_visit!(visitor.visit_id(*hir_id));
+    let TestBinderExists { span: _, params, body } = exists;
     walk_list!(visitor, visit_generic_param, *params);
     try_visit!(visitor.visit_test_binder_body(body));
     V::Result::output()

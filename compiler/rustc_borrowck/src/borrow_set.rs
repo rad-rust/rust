@@ -103,7 +103,7 @@ impl<'tcx> BorrowSet<'tcx> {
 
     // Public method to support Creusot.
     pub fn activations_at_location(&self, location: &Location) -> &[BorrowIndex] {
-        self.activation_map.get(&location).map_or(&[], |activations| &activations[..])
+        self.activation_map.get(location).map_or(&[], |activations| &activations[..])
     }
 
     // Public method to support Creusot.
@@ -296,10 +296,10 @@ impl<'a, 'tcx> GatherBorrows<'a, 'tcx> {
         kind: mir::BorrowKind,
         location: Location,
         target_adt: ty::AdtDef<'tcx>,
-        target_args: &'tcx ty::List<ty::GenericArg<'tcx>>,
+        target_args: ty::GenericArgs<'tcx>,
         target_place: mir::Place<'tcx>,
         source_adt: ty::AdtDef<'tcx>,
-        source_args: &'tcx ty::List<ty::GenericArg<'tcx>>,
+        source_args: ty::GenericArgs<'tcx>,
         source_place: mir::Place<'tcx>,
     ) {
         let mut did_reborrow = false;
@@ -384,10 +384,10 @@ impl<'a, 'tcx> GatherBorrows<'a, 'tcx> {
                         kind,
                         location,
                         *target_field_adt,
-                        target_field_args,
+                        *target_field_args,
                         target_field_place,
                         *source_field_adt,
-                        source_field_args,
+                        *source_field_args,
                         source_field_place,
                     );
                 }
@@ -399,20 +399,28 @@ impl<'a, 'tcx> GatherBorrows<'a, 'tcx> {
             // to avoid capturing the local variable's place.
             let source_phantom_deref_place =
                 source_place.project_deeper(&[PlaceElem::PhantomDeref], self.tcx);
-            if target_args.regions().count() != 1 {
-                bug!(
-                    "ADT containing no '&mut T' or 'T: Reborrow' fields must only have one lifetime to implement Reborrow"
-                );
+            // With no field to reborrow we don't know which of the target's lifetimes
+            // the borrow should be tied to, so borrow the whole source under each of them.
+            let mut target_regions: SmallVec<[RegionVid; 1]> = SmallVec::new();
+            for region in target_args.regions() {
+                let region = region.as_var();
+                if !target_regions.contains(&region) {
+                    target_regions.push(region);
+                }
             }
-            let target_region = target_args.regions().next().unwrap();
-            v.push(BorrowData {
-                kind,
-                region: target_region.as_var(),
-                reserve_location: location,
-                activation_location: TwoPhaseActivation::NotTwoPhase,
-                borrowed_place: source_phantom_deref_place,
-                assigned_place: target_place,
-            });
+            if target_regions.is_empty() {
+                bug!("Reborrow target type has no lifetime arguments");
+            }
+            for region in target_regions {
+                v.push(BorrowData {
+                    kind,
+                    region,
+                    reserve_location: location,
+                    activation_location: TwoPhaseActivation::NotTwoPhase,
+                    borrowed_place: source_phantom_deref_place,
+                    assigned_place: target_place,
+                });
+            }
         }
     }
 }

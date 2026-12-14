@@ -75,10 +75,10 @@ struct Await {
 fn find_await(body: &Body<'_>, suspend: BasicBlock) -> Await {
     // Resume block of the Yield must end in `goto head`
     let unrecognised = |what| span_bug!(body.span, "`.await` at {suspend:?}: {what}");
-    let TerminatorKind::Yield { resume, .. } = body[suspend].terminator().kind else {
+    let TerminatorKind::Yield { resume, .. } = body[suspend].terminator.kind else {
         unrecognised("not a `Yield`")
     };
-    let TerminatorKind::Goto { target: head, .. } = body[resume].terminator().kind else {
+    let TerminatorKind::Goto { target: head, .. } = body[resume].terminator.kind else {
         unrecognised("its resume block doesn't jump back to the loop head")
     };
 
@@ -112,12 +112,12 @@ fn find_await(body: &Body<'_>, suspend: BasicBlock) -> Await {
     // Walk down the CFG from the `Ready` exit until the awaitee is dead, skipping unwind paths and
     // unreachable edges.
     let normal = |bb: BasicBlock| {
-        !body[bb].is_cleanup && !matches!(body[bb].terminator().kind, TerminatorKind::Unreachable)
+        !body[bb].is_cleanup && !matches!(body[bb].terminator.kind, TerminatorKind::Unreachable)
     };
     let mut stack: Vec<BasicBlock> = blocks
         .iter()
         .filter(|&bb| bb != suspend)
-        .flat_map(|bb| body[bb].terminator().successors())
+        .flat_map(|bb| body[bb].terminator.successors())
         .filter(|&succ| !blocks.contains(succ) && normal(succ))
         .collect();
 
@@ -140,14 +140,12 @@ fn find_await(body: &Body<'_>, suspend: BasicBlock) -> Await {
             continue;
         }
 
-        if matches!(
-            body[bb].terminator().kind,
-            TerminatorKind::Yield { .. } | TerminatorKind::Return
-        ) {
+        if matches!(body[bb].terminator.kind, TerminatorKind::Yield { .. } | TerminatorKind::Return)
+        {
             unrecognised("no `StorageDead` of the awaitee after the loop")
         }
 
-        stack.extend(body[bb].terminator().successors().filter(|&succ| normal(succ)));
+        stack.extend(body[bb].terminator.successors().filter(|&succ| normal(succ)));
     }
     Await { suspend, head, blocks, ends }
 }
@@ -315,7 +313,7 @@ fn analyze<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<CheckpointPlan<
     let awaits: Vec<Await> = body
         .basic_blocks
         .iter_enumerated()
-        .filter(|(_, data)| matches!(data.terminator().kind, TerminatorKind::Yield { .. }))
+        .filter(|(_, data)| matches!(data.terminator.kind, TerminatorKind::Yield { .. }))
         .map(|(bb, _)| find_await(body, bb))
         .collect();
     if awaits.is_empty() {
@@ -443,7 +441,7 @@ impl<'tcx> Analysis<'_, 'tcx> {
                     // Stop at the end of another `.await`, which starts an interval of its own
                     stack.extend(
                         body[bb]
-                            .terminator()
+                            .terminator
                             .successors()
                             .filter(|succ| !self.end_of.contains_key(succ)),
                     );
@@ -708,7 +706,7 @@ impl<'tcx> Analysis<'_, 'tcx> {
             // A call can write through any reference among its arguments, or its destination's
             Effect::Call => {
                 let TerminatorKind::Call { func, args, destination, .. } =
-                    &self.body[location.block].terminator().kind
+                    &self.body[location.block].terminator.kind
                 else {
                     return None;
                 };
@@ -968,13 +966,13 @@ impl<'tcx> Visitor<'tcx> for LocalDefsVisitor<'_, 'tcx> {
 /// Whether `block` is part of a loop
 fn on_cycle(body: &Body<'_>, block: BasicBlock) -> bool {
     let mut seen = DenseBitSet::new_empty(body.basic_blocks.len());
-    let mut stack: Vec<BasicBlock> = body[block].terminator().successors().collect();
+    let mut stack: Vec<BasicBlock> = body[block].terminator.successors().collect();
     while let Some(bb) = stack.pop() {
         if bb == block {
             return true;
         }
         if seen.insert(bb) {
-            stack.extend(body[bb].terminator().successors());
+            stack.extend(body[bb].terminator.successors());
         }
     }
     false
@@ -1022,8 +1020,7 @@ fn print<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, plan: &CheckpointPlan<'tcx>
     eprintln!("  entry: {:?}", plan.entry());
     for (index, awaited) in plan.awaits.iter().enumerate() {
         let suspend = awaited.suspend;
-        let span =
-            source_map.span_to_diagnostic_string(body[suspend].terminator().source_info.span);
+        let span = source_map.span_to_diagnostic_string(body[suspend].terminator.source_info.span);
         eprintln!("  .await {index} ({suspend:?}) at {span}");
 
         for interval in &awaited.intervals {
@@ -1073,7 +1070,7 @@ fn print_write_set<'tcx>(
             }
             Effect::Call => {
                 let mut head = String::new();
-                body[location.block].terminator().kind.fmt_head(&mut head).unwrap();
+                body[location.block].terminator.kind.fmt_head(&mut head).unwrap();
                 let id = id_label(body, location);
                 eprintln!("      {location:?} {id:<5} call       {head}");
             }

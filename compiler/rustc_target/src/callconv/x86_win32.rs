@@ -1,7 +1,10 @@
-use rustc_abi::{Align, Float, HasDataLayout, Primitive, Reg, RegKind, TyAbiInterface};
+use rustc_abi::{
+    Align, BackendRepr, Float, HasDataLayout, Primitive, Reg, RegKind, TyAbiInterface,
+};
 
 use crate::callconv::FnAbi;
-use crate::spec::HasTargetSpec;
+use crate::callconv::x86::Flavor;
+use crate::spec::{HasTargetSpec, RustcAbi};
 
 pub(crate) fn compute_abi_info<'a, Ty, C>(
     cx: &C,
@@ -40,10 +43,24 @@ pub(crate) fn compute_abi_info<'a, Ty, C>(
             } else {
                 fn_abi.ret.make_indirect();
             }
+        } else if cx.target_spec().rustc_abi != Some(RustcAbi::Softfloat)
+            && opts.flavor != Flavor::Vectorcall
+            && let BackendRepr::Scalar(scalar) = fn_abi.ret.layout.backend_repr
+            && matches!(scalar.primitive(), Primitive::Float(Float::F32 | Float::F64))
+        {
+            super::x86::pass_on_x87_floating_point_stack(cx, &mut fn_abi.ret);
         } else {
             fn_abi.ret.extend_integer_width_to(32);
         }
     }
+
+    // MSVC 2015+ passes the first 3 vector arguments in [XYZ]MM0-2
+    // See https://reviews.llvm.org/D72114 for Clang behavior
+    let mut remaining_xmm_registers: u32 = match opts.flavor {
+        Flavor::General { regparam: Some(_) } => 0,
+        Flavor::General { regparam: None } | Flavor::Fastcall => 3,
+        Flavor::Vectorcall => 6,
+    };
 
     for arg in fn_abi.args.iter_mut() {
         if arg.is_ignore() || !arg.layout.is_sized() {
@@ -54,9 +71,6 @@ pub(crate) fn compute_abi_info<'a, Ty, C>(
             arg.make_indirect();
             continue;
         }
-
-        // FIXME: MSVC 2015+ will pass the first 3 vector arguments in [XYZ]MM0-2
-        // See https://reviews.llvm.org/D72114 for Clang behavior
 
         let align_4 = Align::from_bytes(4).unwrap();
 
@@ -71,9 +85,9 @@ pub(crate) fn compute_abi_info<'a, Ty, C>(
             //   on stack (via `byval`). For example, this includes `double`, `int64_t`,
             //   and structs containing them, provided they lack an explicit alignment attribute.
             assert!(
-                arg.layout.align.abi >= max_repr_align,
+                arg.layout.align >= max_repr_align,
                 "abi alignment {:?} less than requested alignment {max_repr_align:?}",
-                arg.layout.align.abi,
+                arg.layout.align,
             );
             arg.make_indirect();
         } else if arg.layout.is_aggregate() {
@@ -81,10 +95,21 @@ pub(crate) fn compute_abi_info<'a, Ty, C>(
             // The rules can be found in `X86_32ABIInfo::getTypeStackAlignInBytes` in Clang's `TargetInfo.cpp`.
             let byval_align = align_4;
             arg.pass_by_stack_offset(Some(byval_align));
+        } else if opts.flavor == Flavor::Vectorcall
+            && let BackendRepr::Scalar(scalar) = arg.layout.backend_repr
+            && let Primitive::Float(Float::F32 | Float::F64) = scalar.primitive()
+        {
+            remaining_xmm_registers = remaining_xmm_registers.saturating_sub(1);
+        } else if let BackendRepr::SimdVector { .. } = arg.layout.backend_repr {
+            if let Some(remaining) = remaining_xmm_registers.checked_sub(1) {
+                remaining_xmm_registers = remaining;
+            } else {
+                arg.make_indirect();
+            }
         } else {
             arg.extend_integer_width_to(32);
         }
     }
 
-    super::x86::fill_inregs(cx, fn_abi, opts, false);
+    super::x86::fill_inregs(cx, fn_abi, opts);
 }

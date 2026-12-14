@@ -37,7 +37,8 @@ use rustc_middle::util::Providers;
 use rustc_serialize::opaque::{FileEncoder, MemDecoder};
 use rustc_serialize::{Decodable, Decoder, Encodable, Encoder};
 use rustc_session::Session;
-use rustc_session::config::{OutputFilenames, OutputType};
+use rustc_session::config::OutputFilenames;
+use rustc_session::output::OutputType;
 use rustc_span::{Span, Symbol};
 use rustc_structures::{CrateType, NativeLibKind};
 
@@ -265,7 +266,8 @@ pub struct EiiLinkageInfo {
 #[derive(Clone, Debug, Encodable, Decodable)]
 pub struct CrateInfo {
     pub target_cpu: String,
-    pub target_features: Vec<String>,
+    /// Used for the linker.
+    pub backend_target_features: Vec<String>,
     pub crate_types: Vec<CrateType>,
     pub exported_symbols: UnordMap<CrateType, Vec<SymbolExport>>,
     pub linked_symbols: FxIndexMap<CrateType, Vec<(String, SymbolExportKind)>>,
@@ -295,7 +297,8 @@ pub struct CrateInfo {
 ///
 /// RUSTC_SPECIFIC_FEATURES should be skipped here, those are handled outside codegen.
 pub struct TargetConfig {
-    /// Options to be set in `sess.internal_target_features`.
+    /// Options to be set in `sess.internal_target_features`. This is also used to populate
+    /// `cfg(target_feature)`.
     pub internal_target_features: UnordSet<Symbol>,
     /// Option for `cfg(target_has_reliable_f16)`, true if `f16` basic arithmetic works.
     pub has_reliable_f16: bool,
@@ -326,7 +329,6 @@ pub enum CodegenError {
 
 pub fn provide(providers: &mut Providers) {
     crate::back::symbol_export::provide(providers);
-    crate::base::provide(&mut providers.queries);
     crate::target_features::provide(&mut providers.queries);
     crate::codegen_attrs::provide(&mut providers.queries);
 }

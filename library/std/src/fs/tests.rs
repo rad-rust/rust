@@ -1,3 +1,6 @@
+// Miri only has (almost) full fs support on Linux
+#![cfg(not(all(skip_unsupported_miri_tests, not(target_os = "linux"))))]
+
 use rand::RngCore;
 
 use super::Dir;
@@ -342,10 +345,11 @@ fn file_lock_double() {
     // A file handle may acquire both a shared and exclusive lock.
     check!(f1.lock());
     check!(f1.lock_shared());
-    // The behavior here differs between Windows and Unix: on Windows, f1 holds both locks;
+    // The behavior here differs between Windows/Haiku/Hurd and Unix:
+    // on the former, f1 holds both locks;
     // on Unix, the lock got downgraded so f1 only holds the shared lock.
     assert_matches!(f2.try_lock(), Err(TryLockError::WouldBlock));
-    if cfg!(any(windows, target_os = "haiku")) {
+    if cfg!(any(windows, target_os = "haiku", target_os = "hurd")) {
         assert_matches!(f2.try_lock_shared(), Err(TryLockError::WouldBlock));
     } else {
         check!(f2.try_lock_shared());
@@ -688,6 +692,7 @@ fn set_get_permissions_nofollows_symlink() {
             target_os = "openbsd",
             target_os = "netbsd",
             target_os = "dragonfly",
+            target_os = "hurd",
             target_os = "nto",
             target_os = "qnx"
         ) => {
@@ -829,7 +834,8 @@ fn file_test_io_seek_read_exact_write_all() {
 fn file_test_windows_fileext_trait_case_1() {
     use crate::os::windows::fs::FileExt;
 
-    // Test when seek_read_exact(), seek_write_all() are called with empty buffers.
+    // Test when seek_read_exact(), seek_read_buf_exact(), seek_write_all() are called with empty
+    // buffers.
     struct MockFile {}
 
     impl FileExt for MockFile {
@@ -842,11 +848,22 @@ fn file_test_windows_fileext_trait_case_1() {
         }
     }
 
-    let mock_file = MockFile {};
-    check!(mock_file.seek_read_exact(&mut [], 0));
-    check!(mock_file.seek_write_all(&[], 0));
-    check!(mock_file.seek_read_exact(&mut [], 420));
-    check!(mock_file.seek_write_all(&[], 420));
+    for offset in [0, 1, 420] {
+        {
+            let mock_file = MockFile {};
+            check!(mock_file.seek_read_exact(&mut [], offset));
+        }
+        {
+            let mock_file = MockFile {};
+            let mut buf = [MaybeUninit::uninit(); 0];
+            let mut buf = BorrowedBuf::from(buf.as_mut_slice());
+            check!(mock_file.seek_read_buf_exact(buf.unfilled(), offset));
+        }
+        {
+            let mock_file = MockFile {};
+            check!(mock_file.seek_write_all(&[], offset));
+        }
+    }
 }
 
 #[test]
@@ -882,10 +899,10 @@ fn file_test_windows_fileext_trait_case_2() {
         }
     }
 
-    let mut buf = [0; 256];
     for offset in [0, 1, 420] {
         {
             let mock_file = MockFile::new(offset);
+            let mut buf = [0; 256];
             assert_eq!(
                 mock_file.seek_read_exact(&mut buf, offset).unwrap_err().kind(),
                 ErrorKind::UnexpectedEof
@@ -895,6 +912,18 @@ fn file_test_windows_fileext_trait_case_2() {
         }
         {
             let mock_file = MockFile::new(offset);
+            let mut buf = [MaybeUninit::uninit(); 256];
+            let mut buf = BorrowedBuf::from(buf.as_mut_slice());
+            assert_eq!(
+                mock_file.seek_read_buf_exact(buf.unfilled(), offset).unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+            assert_eq!(*mock_file.read_calls.borrow(), 1);
+            assert_eq!(*mock_file.write_calls.borrow(), 0);
+        }
+        {
+            let mock_file = MockFile::new(offset);
+            let buf = [42_u8; 69];
             assert_eq!(
                 mock_file.seek_write_all(&buf, offset).unwrap_err().kind(),
                 ErrorKind::WriteZero
@@ -938,10 +967,10 @@ fn file_test_windows_fileext_trait_case_3() {
         }
     }
 
-    let mut buf = [0; 256];
     for offset in [0, 1, 420] {
         {
             let mock_file = MockFile::new(offset);
+            let mut buf = [0; 256];
             assert_eq!(
                 mock_file.seek_read_exact(&mut buf, offset).unwrap_err().kind(),
                 ErrorKind::PermissionDenied
@@ -951,6 +980,18 @@ fn file_test_windows_fileext_trait_case_3() {
         }
         {
             let mock_file = MockFile::new(offset);
+            let mut buf = [MaybeUninit::uninit(); 256];
+            let mut buf = BorrowedBuf::from(buf.as_mut_slice());
+            assert_eq!(
+                mock_file.seek_read_buf_exact(buf.unfilled(), offset).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+            assert_eq!(*mock_file.read_calls.borrow(), 1);
+            assert_eq!(*mock_file.write_calls.borrow(), 0);
+        }
+        {
+            let mock_file = MockFile::new(offset);
+            let buf = [42_u8; 69];
             assert_eq!(
                 mock_file.seek_write_all(&buf, offset).unwrap_err().kind(),
                 ErrorKind::ConnectionRefused
@@ -994,10 +1035,10 @@ fn file_test_windows_fileext_trait_case_4() {
         }
     }
 
-    let mut buf = [0; 256];
     for offset in [0, 1, 420] {
         {
             let mock_file = MockFile::new(offset);
+            let mut buf = [0; 256];
             assert_eq!(
                 mock_file.seek_read_exact(&mut buf, offset).unwrap_err().kind(),
                 ErrorKind::Interrupted
@@ -1007,6 +1048,18 @@ fn file_test_windows_fileext_trait_case_4() {
         }
         {
             let mock_file = MockFile::new(offset);
+            let mut buf = [MaybeUninit::uninit(); 256];
+            let mut buf = BorrowedBuf::from(buf.as_mut_slice());
+            assert_eq!(
+                mock_file.seek_read_buf_exact(buf.unfilled(), offset).unwrap_err().kind(),
+                ErrorKind::Interrupted
+            );
+            assert_eq!(*mock_file.read_calls.borrow(), 1);
+            assert_eq!(*mock_file.write_calls.borrow(), 0);
+        }
+        {
+            let mock_file = MockFile::new(offset);
+            let buf = [42_u8; 69];
             assert_eq!(
                 mock_file.seek_write_all(&buf, offset).unwrap_err().kind(),
                 ErrorKind::Interrupted
@@ -1070,6 +1123,14 @@ fn file_test_windows_fileext_trait_case_5() {
         }
         {
             let mock_file = MockFile::new(offset);
+            let mut buf = [MaybeUninit::uninit(); MSG.len()];
+            let mut buf = BorrowedBuf::from(buf.as_mut_slice());
+            check!(mock_file.seek_read_buf_exact(buf.unfilled(), offset));
+            assert_eq!(*mock_file.read_calls.borrow(), 1);
+            assert_eq!(*mock_file.write_calls.borrow(), 0);
+        }
+        {
+            let mock_file = MockFile::new(offset);
             check!(mock_file.seek_write_all(MSG, offset));
             assert_eq!(*mock_file.read_calls.borrow(), 0);
             assert_eq!(*mock_file.write_calls.borrow(), 1);
@@ -1121,6 +1182,14 @@ fn file_test_windows_fileext_trait_case_6() {
             let mut buf = [0; MSG.len()];
             check!(mock_file.seek_read_exact(&mut buf, offset));
             assert_eq!(&buf, MSG);
+            assert_eq!(*mock_file.read_calls.borrow(), MSG.len());
+            assert_eq!(*mock_file.write_calls.borrow(), 0);
+        }
+        {
+            let mock_file = MockFile::new(offset);
+            let mut buf = [MaybeUninit::uninit(); MSG.len()];
+            let mut buf = BorrowedBuf::from(buf.as_mut_slice());
+            check!(mock_file.seek_read_buf_exact(buf.unfilled(), offset));
             assert_eq!(*mock_file.read_calls.borrow(), MSG.len());
             assert_eq!(*mock_file.write_calls.borrow(), 0);
         }
@@ -1339,6 +1408,14 @@ fn recursive_mkdir() {
 }
 
 #[test]
+fn recursive_mkdir_with_trailing_cur_dir() {
+    let tmpdir = tmpdir();
+    let dir = tmpdir.join("foo").join(".");
+    check!(fs::create_dir_all(&dir));
+    assert!(dir.is_dir())
+}
+
+#[test]
 fn recursive_mkdir_failure() {
     let tmpdir = tmpdir();
     let dir = tmpdir.join("d1");
@@ -1416,7 +1493,7 @@ fn recursive_rmdir() {
 }
 
 #[test]
-fn recursive_rmdir_of_symlink() {
+fn recursive_rmdir_of_dir_symlink() {
     // test we do not recursively delete a symlink but only dirs.
     let tmpdir = tmpdir();
     let link = tmpdir.join("d1");
@@ -1443,8 +1520,6 @@ fn recursive_rmdir_of_file_fails() {
 }
 
 #[test]
-// only Windows makes a distinction between file and directory symlinks.
-#[cfg(windows)]
 fn recursive_rmdir_of_file_symlink() {
     let tmpdir = tmpdir();
     if !got_symlink_permission(&tmpdir) {
@@ -1455,9 +1530,12 @@ fn recursive_rmdir_of_file_symlink() {
     let f2 = tmpdir.join("f2");
     check!(check!(File::create(&f1)).write(b"foo"));
     check!(symlink_file(&f1, &f2));
-    match fs::remove_dir_all(&f2) {
-        Ok(..) => panic!("wanted a failure"),
-        Err(..) => {}
+    let res = fs::remove_dir_all(&f2);
+    // Windows and Unix behavior differs here.
+    if cfg!(windows) {
+        let _err = res.unwrap_err();
+    } else {
+        let _ok = res.unwrap();
     }
 }
 
@@ -1831,7 +1909,6 @@ fn fchmod_works() {
     check!(file.set_permissions(p));
 }
 
-#[cfg(not(target_os = "android"))]
 #[test]
 fn fchmodat_works() {
     let tmpdir = tmpdir();
@@ -2030,6 +2107,48 @@ fn open_flavors() {
 }
 
 #[test]
+fn nofollow() {
+    let tmpdir = tmpdir();
+    if !got_symlink_permission(&tmpdir) {
+        return;
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).nofollow(true);
+
+    let filename = tmpdir.join("file.txt");
+    let linkname = tmpdir.join("link");
+    check!(fs::write(&filename, b"hello world"));
+    check!(symlink_file(&filename, &linkname));
+
+    // Opening the link fails, but opening the file directly still works.
+    let err = opts.open(&linkname).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::FilesystemLoop);
+    check!(opts.open(&filename));
+
+    // We still follow directory symlinks in the path.
+    let dirlinkname = tmpdir.join("dirlink");
+    check!(symlink_dir(tmpdir.path(), &dirlinkname));
+    check!(opts.open(dirlinkname.join("file.txt")));
+
+    // We also still follow hardlinks.
+    let hardlinkname = tmpdir.join("hardlink");
+    check!(fs::hard_link(&filename, &hardlinkname));
+    check!(opts.open(&hardlinkname));
+
+    // Also check `fs::Dir` methods.
+    check!(fs::Dir::open(&dirlinkname)); // just to confirm that it works without nofollow
+    let err = fs::Dir::open_with(&dirlinkname, &opts).unwrap_err();
+    assert_matches!(err.kind(), ErrorKind::FilesystemLoop | ErrorKind::NotADirectory); // different error on Linux
+    let dir = check!(fs::Dir::open_with(tmpdir.path(), &opts));
+    let err = dir.open_file_with("link", &opts).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::FilesystemLoop);
+    check!(dir.open_dir("dirlink")); // just to confirm that it works without nofollow
+    let err = dir.open_dir_with("dirlink", &opts).unwrap_err();
+    assert_matches!(err.kind(), ErrorKind::FilesystemLoop | ErrorKind::NotADirectory); // different error on Linux
+}
+
+#[test]
 #[cfg(windows)]
 fn windows_access_mode_override() {
     // ensure that using access_mode negates the need for using write or append
@@ -2131,7 +2250,7 @@ fn realpath_works() {
     let tmpdir = tmpdir();
     if !got_symlink_permission(&tmpdir) {
         return;
-    };
+    }
 
     let tmpdir = fs::canonicalize(tmpdir.path()).unwrap();
     let file = tmpdir.join("test");
@@ -2158,7 +2277,7 @@ fn realpath_works_tricky() {
     let tmpdir = tmpdir();
     if !got_symlink_permission(&tmpdir) {
         return;
-    };
+    }
 
     let tmpdir = fs::canonicalize(tmpdir.path()).unwrap();
     let a = tmpdir.join("a");
@@ -2329,7 +2448,7 @@ fn symlink_hard_link() {
     let tmpdir = tmpdir();
     if !got_symlink_permission(&tmpdir) {
         return;
-    };
+    }
 
     // Create "file", a file.
     check!(fs::File::create(tmpdir.join("file")));
@@ -2503,7 +2622,7 @@ fn test_eq_windows_file_type() {
 /// Regression test for https://github.com/rust-lang/rust/issues/50619.
 #[test]
 #[cfg(target_os = "linux")]
-#[cfg_attr(miri, ignore)] // Cannot spawn processes on Miri
+#[cfg(not(skip_unsupported_miri_tests))] // Command not supported by Miri
 fn test_read_dir_infinite_loop() {
     use crate::io::ErrorKind;
     use crate::process::Command;
@@ -2689,7 +2808,6 @@ fn test_hidden_file_truncation() {
         .open(&path)
         .unwrap();
     file.write("hidden world!".as_bytes()).unwrap();
-    file.flush().unwrap();
     drop(file);
 
     // Create a new file by truncating the existing one.
@@ -3234,7 +3352,6 @@ fn test_dir_write_file() {
     let dir = check!(Dir::open(tmpdir.path()));
     let mut f = check!(dir.open_file_with("foo.txt", &OpenOptions::new().write(true).create(true)));
     check!(f.write(b"bar"));
-    check!(f.flush());
     drop(f);
     let mut f = check!(File::open(tmpdir.join("foo.txt")));
     let mut buf = [0u8; 3];
@@ -3247,9 +3364,16 @@ fn test_dir_remove_file() {
     let tmpdir = tmpdir();
     let mut f = check!(File::create(tmpdir.join("foo.txt")));
     check!(f.write(b"bar"));
-    check!(f.flush());
     drop(f);
     let dir = check!(Dir::open(tmpdir.path()));
+
+    if got_symlink_permission(&tmpdir) {
+        // Removing a symlink should remove the link, not the destination.
+        check!(symlink_file("foo.txt", &tmpdir.join("link")));
+        check!(dir.remove_file("link"));
+        assert!(check!(dir.metadata("foo.txt")).is_file()); // file still exists
+    }
+
     check!(dir.remove_file("foo.txt"));
     assert!(!matches!(exists(tmpdir.join("foo.txt")), Ok(true)));
 }
@@ -3266,17 +3390,36 @@ fn test_dir_rename_file() {
     let mut buf = [0u8; 3];
     check!(f.read_exact(&mut buf));
     assert_eq!(b"bar", &buf);
+
+    // Renaming a symlink should rename the link, not the destination.
+    if got_symlink_permission(&tmpdir) {
+        check!(symlink_file("baz.txt", &tmpdir.join("link")));
+        check!(dir.rename("link", &dir, "link-renamed"));
+        assert!(check!(dir.symlink_metadata("baz.txt")).is_file()); // file still exists
+        assert!(check!(dir.symlink_metadata("link-renamed")).is_symlink()); // symlink has new name
+    }
 }
 
-// FIXME: re-enable once QNX fixes TOCTOU bug for fs::remove_dir
-// Note that it may get fixed in QNX 8 in a future libc release
-// ... https://github.com/rust-lang/rust/issues/153781
-#[cfg_attr(any(target_os = "nto", target_os = "qnx"), ignore)]
 #[test]
 fn test_dir_remove_dir() {
     let tmpdir = tmpdir();
     check!(fs::create_dir(tmpdir.join("foo")));
     let dir = check!(Dir::open(tmpdir.path()));
+
+    if got_symlink_permission(&tmpdir) {
+        // Removing a symlink should remove the link, not the destination.
+        check!(symlink_dir("foo", &tmpdir.join("link")));
+        if cfg!(windows) {
+            // directory symlinks need `remove_dir` on Windows
+            dir.remove_file("link").unwrap_err();
+            check!(dir.remove_dir("link"));
+        } else {
+            dir.remove_dir("link").unwrap_err();
+            check!(dir.remove_file("link"));
+        }
+        assert!(check!(dir.metadata("foo")).is_dir()); // dir still exists
+    }
+
     check!(dir.remove_dir("foo"));
     assert!(!matches!(exists(tmpdir.join("foo")), Ok(true)));
 }
@@ -3289,6 +3432,14 @@ fn test_dir_rename_dir() {
     check!(dir.rename("foo", &dir, "baz"));
     let m = check!(tmpdir.join("baz").metadata());
     assert!(m.is_dir());
+
+    // Renaming a symlink should rename the link, not the destination.
+    if got_symlink_permission(&tmpdir) {
+        check!(symlink_dir("baz", &tmpdir.join("link")));
+        check!(dir.rename("link", &dir, "link-renamed"));
+        assert!(check!(dir.symlink_metadata("baz")).is_dir()); // dir still exists
+        assert!(check!(dir.symlink_metadata("link-renamed")).is_symlink()); // symlink has new name
+    }
 }
 
 #[test]
@@ -3308,7 +3459,6 @@ fn test_dir_open_dir() {
     let mut f =
         check!(dir2.open_file_with("bar.txt", &OpenOptions::new().create(true).write(true)));
     check!(f.write(b"baz"));
-    check!(f.flush());
     drop(f);
     let dir3 = check!(dir1.open_dir("foo"));
     let mut f = check!(dir3.open_file("bar.txt"));
@@ -3339,6 +3489,19 @@ fn test_dir_metadata() {
     let metadata = check!(dir.symlink_metadata("link"));
     assert!(!metadata.is_file());
     assert!(metadata.is_symlink());
+}
+
+#[test]
+fn test_read_dir_dir() {
+    let tmpdir = tmpdir();
+    check!(fs::write(tmpdir.path().join("file.txt"), b"hello"));
+
+    let read_dir = check!(fs::read_dir(tmpdir.path()));
+    let dir = check!(read_dir.dir());
+    let mut f = check!(dir.open_file("file.txt"));
+    let mut data = vec![];
+    check!(f.read_to_end(&mut data));
+    assert_eq!(data, b"hello");
 }
 
 fn root_test_dir(what: &str) -> PathBuf {

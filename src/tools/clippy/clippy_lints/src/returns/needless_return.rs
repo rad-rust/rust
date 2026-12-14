@@ -12,8 +12,9 @@ use rustc_errors::Applicability;
 use rustc_hir::intravisit::FnKind;
 use rustc_hir::{Body, Expr, ExprKind, HirId, MatchSource, StmtKind};
 use rustc_lint::{LateContext, LintContext as _};
+use rustc_lint_defs::LintName;
 use rustc_middle::ty::{self, Ty};
-use rustc_span::{BytePos, Ident, Pos as _, Span};
+use rustc_span::{BytePos, Pos as _, Span};
 use std::borrow::Cow;
 use std::fmt::Display;
 
@@ -72,7 +73,7 @@ pub(super) fn check_fn<'tcx>(cx: &LateContext<'tcx>, kind: FnKind<'tcx>, body: &
             } else {
                 RetReplacement::Empty
             };
-            check_final_expr(cx, &body.value, vec![], replacement, None);
+            check_final_expr(cx, body.value, vec![], replacement, None);
         },
         FnKind::ItemFn(..) | FnKind::Method(..) => {
             check_block_return(cx, &body.value.kind, sp, vec![]);
@@ -188,9 +189,10 @@ fn check_final_expr<'tcx>(
                         matches!(
                             lint,
                             LintCheck {
-                                tool: Some(Ident { name: sym::clippy, .. }),
-                                lint_name: sym::needless_return | sym::style | sym::all | sym::warnings,
-                                rest: None,
+                                lint_name_normalized: LintName {
+                                    tool: Some(sym::clippy),
+                                    name: sym::needless_return | sym::style | sym::all | sym::warnings
+                                },
                                 kind: LintCheckKind::Expect,
                                 ..
                             }

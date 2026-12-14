@@ -167,6 +167,7 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
             // Unsized, size of 0, or no layout: early exit above
             ty::Str
             | ty::Slice(_)
+            | ty::View(..)
             | ty::Dynamic(..)
             | ty::Foreign(_)
             | ty::Never

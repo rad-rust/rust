@@ -21,7 +21,7 @@ pub(crate) fn suspend_sites(body: &Body<'_>) -> Vec<SuspendSite> {
         .basic_blocks
         .iter_enumerated()
         .filter_map(|(block, data)| {
-            if !matches!(data.terminator().kind, TerminatorKind::Return) {
+            if !matches!(data.terminator.kind, TerminatorKind::Return) {
                 return None;
             }
             let StatementKind::SetDiscriminant { variant_index, .. } = data.statements.last()?.kind

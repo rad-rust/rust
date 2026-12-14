@@ -717,16 +717,6 @@ impl<T, A: Allocator> Box<T, A> {
         Self::into_pin(Self::new_in(x, alloc))
     }
 
-    /// Converts a `Box<T>` into a `Box<[T]>`
-    ///
-    /// This conversion does not allocate on the heap and happens in place.
-    #[unstable(feature = "box_into_boxed_slice", issue = "71582")]
-    pub fn into_boxed_slice(boxed: Self) -> Box<[T], A> {
-        let (raw, alloc) = Box::into_raw_with_allocator(boxed);
-        // SAFETY: A pointer to T is also a valid pointer to [T; 1].
-        unsafe { Box::from_raw_in(raw as *mut [T; 1], alloc) }
-    }
-
     /// Consumes the `Box`, returning the wrapped value.
     ///
     /// # Examples
@@ -1913,9 +1903,9 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     /// [`as_non_null`]: Self::as_non_null
     #[must_use]
     #[stable(feature = "box_as_ptr", since = "1.98.0")]
-    #[rustc_never_returns_null_ptr]
-    #[rustc_as_ptr]
     #[inline]
+    #[lint::as_ptr]
+    #[lint::never_returns_null_ptr]
     pub fn as_mut_ptr(b: &mut Self) -> *mut T {
         // This is a primitive deref, not going through `DerefMut`, and therefore not materializing
         // any references.
@@ -1962,9 +1952,9 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     /// [`as_non_null`]: Self::as_non_null
     #[must_use]
     #[stable(feature = "box_as_ptr", since = "1.98.0")]
-    #[rustc_never_returns_null_ptr]
-    #[rustc_as_ptr]
     #[inline]
+    #[lint::as_ptr]
+    #[lint::never_returns_null_ptr]
     pub fn as_ptr(b: &Self) -> *const T {
         // This is a primitive deref, not going through `DerefMut`, and therefore not materializing
         // any references.
@@ -2006,7 +1996,7 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     /// [`as_non_null`]: Self::as_non_null
     #[must_use]
     #[unstable(feature = "box_as_non_null", issue = "157345")]
-    #[rustc_as_ptr]
+    #[lint::as_ptr]
     #[inline]
     pub fn as_non_null(b: &mut Self) -> NonNull<T> {
         // SAFETY: `Box` is guaranteed to be non-null.
@@ -2431,8 +2421,6 @@ impl<T: fmt::Debug + ?Sized, A: Allocator> fmt::Debug for Box<T, A> {
 #[stable(feature = "rust1", since = "1.0.0")]
 impl<T: ?Sized, A: Allocator> fmt::Pointer for Box<T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // It's not possible to extract the inner Uniq directly from the Box,
-        // instead we cast it to a *const which aliases the Unique
         let ptr: *const T = &**self;
         fmt::Pointer::fmt(&ptr, f)
     }
@@ -2695,6 +2683,12 @@ unsafe impl<T: ?Sized + Allocator, A: Allocator> Allocator for Box<T, A> {
         unsafe { (**self).shrink(ptr, old_layout, new_layout) }
     }
 }
+
+#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+#[unstable_feature_bound(allocator_ext)]
+unsafe impl<T: ?Sized + StaticAllocator, A: Allocator> StaticAllocator for Box<T, A> {}
+
+/// This trait impl is unstable and only usable on nightly with `feature(allocator_ext)`.
 #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
 #[unstable_feature_bound(allocator_ext)]
 impl<T: ?Sized + Allocator, A: Allocator> AllocatorNightly for Box<T, A> {}

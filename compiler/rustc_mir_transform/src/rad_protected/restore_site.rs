@@ -27,7 +27,7 @@ pub(crate) fn generate_starting_restore_site<'tcx>(
             _ => None,
         })
         .unwrap_or_else(|| span_bug!(body.span, "the first block doesn't read the state"));
-    let TerminatorKind::SwitchInt { targets, .. } = &start.terminator().kind else {
+    let TerminatorKind::SwitchInt { targets, .. } = &start.terminator.kind else {
         span_bug!(body.span, "the first block doesn't switch on the state");
     };
     let unresumed = CoroutineArgs::UNRESUMED as u128;
@@ -41,11 +41,10 @@ pub(crate) fn generate_starting_restore_site<'tcx>(
     let source_info = SourceInfo::outermost(body.span);
     let blocks = body.basic_blocks_mut();
     let entry = blocks.push(BasicBlockData::new(
-        Some(Terminator { source_info, kind: TerminatorKind::goto(body_start), id: None }),
+        Terminator { source_info, kind: TerminatorKind::goto(body_start), id: None },
         false,
     ));
-    let TerminatorKind::SwitchInt { targets, .. } = &mut blocks[START_BLOCK].terminator_mut().kind
-    else {
+    let TerminatorKind::SwitchInt { targets, .. } = &mut blocks[START_BLOCK].terminator.kind else {
         unreachable!("checked above");
     };
     targets.all_targets_mut()[arm] = entry;

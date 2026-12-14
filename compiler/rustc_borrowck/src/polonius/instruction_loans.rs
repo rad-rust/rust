@@ -124,7 +124,7 @@ impl SiteLoans {
             }
 
             // Add the terminator too if it can do a write
-            let terminator = data.terminator();
+            let terminator = &data.terminator;
             let Some(id) = terminator.id else { continue };
             let mut summary_used = None;
             let used = match &terminator.kind {

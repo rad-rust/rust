@@ -265,6 +265,10 @@ mod ok {
     #[test]
     fn field_expr() { run_and_expect_no_errors("test_data/parser/inline/ok/field_expr.rs"); }
     #[test]
+    fn final_assoc_fn() {
+        run_and_expect_no_errors("test_data/parser/inline/ok/final_assoc_fn.rs");
+    }
+    #[test]
     fn fn_() { run_and_expect_no_errors("test_data/parser/inline/ok/fn_.rs"); }
     #[test]
     fn fn_decl() { run_and_expect_no_errors("test_data/parser/inline/ok/fn_decl.rs"); }
@@ -865,6 +869,10 @@ mod err {
     #[test]
     fn fn_ret_recovery() {
         run_and_expect_errors("test_data/parser/inline/err/fn_ret_recovery.rs");
+    }
+    #[test]
+    fn function_missing_name() {
+        run_and_expect_errors("test_data/parser/inline/err/function_missing_name.rs");
     }
     #[test]
     fn function_ret_type_missing_arrow() {
