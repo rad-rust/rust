@@ -7,11 +7,16 @@ use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
 use super::logger::Logger;
 use super::suspend_site::SuspendSite;
 
+/// The size of the runtime's snapshot table
+/// Must match the runtime's MAX_IDS const
+const MAX_IDS: u32 = 512;
+
 pub(crate) struct Region<'tcx> {
     pub place: Place<'tcx>,
     pub ty: Ty<'tcx>,
     pub size: u64,
-    pub compare: bool,
+    pub id: u32,
+    pub is_ref: bool,
 }
 
 pub(crate) struct Env<'tcx, 'a> {
@@ -23,6 +28,9 @@ pub(crate) struct Env<'tcx, 'a> {
 
     head_ty: Option<Ty<'tcx>>,
     regions: Vec<Region<'tcx>>,
+
+    next_id: u32,
+    emit: bool,
 }
 
 const MAX_UNROLL: u64 = 16;
@@ -39,7 +47,17 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
     ) -> Self {
         let typing_env = body.typing_env(tcx);
 
-        Self { tcx, body, site, objects, typing_env, head_ty: None, regions: vec![] }
+        Self {
+            tcx,
+            body,
+            site,
+            objects,
+            typing_env,
+            head_ty: None,
+            regions: vec![],
+            next_id: 0,
+            emit: false,
+        }
     }
 
     pub(crate) fn coroutine_place(
@@ -70,6 +88,13 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
 
         self.collect_regions(layout, this, &upvar_tys);
 
+        if self.next_id > MAX_IDS {
+            return Err(format!(
+                "Requested {} IDs, exceeding the maximum in the runtime's table ({MAX_IDS})",
+                self.next_id
+            ));
+        }
+
         Ok(self.regions)
     }
 
@@ -81,42 +106,52 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
     ) {
         let objects = self.objects;
 
-        for &(object, object_depth) in objects {
-            let deep = object_depth == Depth::Deep;
+        // TODO: This is inefficient:
+        //      1. Every call recomputes Regions from scratch
+        //      2. Every slot is kept for the whole run (never reused)
+        // In the future, we will share computation across calls and use liveness-aware ID allocation
+        for (i, &ty) in upvar_tys.iter().enumerate() {
+            let depth = objects
+                .iter()
+                .filter_map(|&(object, depth)| match object {
+                    CheckpointObject::Upvar(None) => Some(depth),
+                    CheckpointObject::Upvar(Some(f)) if f.as_usize() == i => Some(depth),
+                    _ => None,
+                })
+                .max();
 
-            match object {
-                CheckpointObject::Discriminant => {}
+            self.head_ty = Some(ty);
+            self.emit = depth.is_some();
+            self.field(this, i, ty, depth == Some(Depth::Deep), 0);
+        }
 
-                CheckpointObject::Saved(field, slot) => {
-                    let ty = layout.field_tys[slot].ty;
-                    self.head_ty = Some(ty);
+        for (slot, saved) in layout.field_tys.iter_enumerated() {
+            let ty = saved.ty;
+            let chosen = objects.iter().find_map(|&(object, depth)| match object {
+                CheckpointObject::Saved(field, s) if s == slot => Some((field, depth)),
+                _ => None,
+            });
 
-                    let place = this.project_deeper(
-                        &[PlaceElem::Downcast(None, self.site.state), PlaceElem::Field(field, ty)],
-                        self.tcx,
-                    );
-                    self.regions(place, ty, deep, 0);
-                }
+            self.head_ty = Some(ty);
+            self.emit = chosen.is_some();
 
-                CheckpointObject::Upvar(field) => {
-                    let fields: Vec<usize> = match field {
-                        Some(f) => vec![f.as_usize()],
-                        None => (0..upvar_tys.len()).collect(),
-                    };
-
-                    for field in fields {
-                        let ty = upvar_tys[field];
-                        self.head_ty = Some(ty);
-                        self.field(this, field, ty, deep, 0);
-                    }
-                }
-
-                CheckpointObject::Outside => {}
-            }
+            let place = match chosen {
+                Some((field, _)) => this.project_deeper(
+                    &[PlaceElem::Downcast(None, self.site.state), PlaceElem::Field(field, ty)],
+                    self.tcx,
+                ),
+                None => this,
+            };
+            let deep = matches!(chosen, Some((_, Depth::Deep)));
+            self.regions(place, ty, deep, 0);
         }
     }
 
     fn regions(&mut self, place: Place<'tcx>, ty: Ty<'tcx>, deep: bool, depth: u8) {
+        if self.next_id > MAX_IDS {
+            return;
+        }
+
         let ty = self.norm(ty);
         let size = match self.size_of(ty) {
             Err(err) => {
@@ -138,7 +173,7 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
             | ty::Float(_)
             | ty::FnPtr(..)
             | ty::Pat(..) => {
-                self.opaque(place, ty, size, true);
+                self.opaque(place, ty, size, false);
             }
 
             // Unsized, size of 0, or no layout: early exit above
@@ -184,7 +219,7 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
             }
 
             ty::Array(elem, len) => match len.try_to_target_usize(self.tcx) {
-                _ if self.is_primitive(elem) => self.opaque(place, ty, size, true),
+                _ if self.is_primitive(elem) => self.opaque(place, ty, size, false),
                 Some(count) if count <= MAX_UNROLL => {
                     for offset in 0..count {
                         let element = place.project_deeper(
@@ -202,27 +237,30 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
             },
 
             ty::Ref(_, pointee, _) => {
-                self.opaque(place, ty, size, false);
-
-                if !deep {
-                    return;
-                }
+                self.opaque(place, ty, size, true);
 
                 if depth >= MAX_DEPTH {
-                    self.warn(
-                        ty,
-                        &format!("exceeds {MAX_DEPTH} nested references: {SKIP_CHECKPOINT_MSG}"),
-                    );
+                    if deep {
+                        self.warn(
+                            ty,
+                            &format!("exceeds {MAX_DEPTH} nested references: {SKIP_CHECKPOINT_MSG}"),
+                        );
+                    }
                     return;
                 }
 
                 if !pointee.is_sized(self.tcx, self.typing_env) {
-                    self.warn(ty, &format!("points to unsized data: {SKIP_CHECKPOINT_MSG}"));
+                    if deep {
+                        self.warn(ty, &format!("points to unsized data: {SKIP_CHECKPOINT_MSG}"));
+                    }
                     return;
                 }
 
+                let emit = self.emit;
+                self.emit = emit && deep;
                 let target = place.project_deeper(&[PlaceElem::Deref], self.tcx);
-                self.regions(target, pointee, true, depth + 1);
+                self.regions(target, pointee, deep, depth + 1);
+                self.emit = emit;
             }
 
             // Opaque that might contain a ptr
@@ -236,18 +274,23 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
         }
     }
 
-    fn opaque(&mut self, place: Place<'tcx>, ty: Ty<'tcx>, size: u64, compare: bool) {
-        self.regions.push(Region { place, ty, size, compare })
+    fn opaque(&mut self, place: Place<'tcx>, ty: Ty<'tcx>, size: u64, is_ref: bool) {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        if self.emit {
+            self.regions.push(Region { place, ty, size, id, is_ref });
+        }
     }
 
     fn opaque_ptr(&mut self, place: Place<'tcx>, ty: Ty<'tcx>, size: u64) {
         self.error(ty, &format!("holds a pointer: {SKIP_CHECKPOINT_MSG}"));
-        self.opaque(place, ty, size, false);
+        self.opaque(place, ty, size, true);
     }
 
     fn opaque_maybe_ptr(&mut self, place: Place<'tcx>, ty: Ty<'tcx>, size: u64) {
         self.warn(ty, &format!("may hold a pointer: {SKIP_CHECKPOINT_MSG}"));
-        self.opaque(place, ty, size, false);
+        self.opaque(place, ty, size, true);
     }
 
     fn warn(&self, ty: Ty<'tcx>, message: &str) {
@@ -259,6 +302,10 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
     }
 
     fn report(&self, ty: Ty<'tcx>, message: &str, error: bool) {
+        if !self.emit {
+            return;
+        }
+
         let message = match self.head_ty {
             Some(head) if self.norm(head) != ty => {
                 format!("'{ty}' within '{head}' {message}")

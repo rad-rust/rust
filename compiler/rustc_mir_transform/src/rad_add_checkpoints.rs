@@ -436,14 +436,18 @@ fn build_regions<'tcx>(
         let scalar = Scalar::from_target_usize(v, &tcx);
         Operand::const_from_scalar(tcx, tcx.types.usize, scalar, span)
     };
+    let u32_const = |v: u32| {
+        let scalar = Scalar::from_u32(v);
+        Operand::const_from_scalar(tcx, tcx.types.u32, scalar, span)
+    };
     let bool_const = |b: bool| {
         let scalar = Scalar::from_bool(b);
         Operand::const_from_scalar(tcx, tcx.types.bool, scalar, span)
     };
 
-    // let regions: [(*mut u8, usize, bool); n];
+    // let regions: [(*mut u8, usize, u32, bool); n];
     let u8_ptr = Ty::new_ptr(tcx, tcx.types.u8, Mutability::Mut);
-    let pair_ty = Ty::new_tup(tcx, &[u8_ptr, tcx.types.usize, tcx.types.bool]);
+    let pair_ty = Ty::new_tup(tcx, &[u8_ptr, tcx.types.usize, tcx.types.u32, tcx.types.bool]);
     let array_ty = Ty::new_array(tcx, pair_ty, n);
     let array = new_local(body, array_ty);
 
@@ -456,12 +460,13 @@ fn build_regions<'tcx>(
         let ptr = new_local(body, u8_ptr);
         assign(ptr.into(), Rvalue::Cast(CastKind::PtrToPtr, Operand::Move(raw.into()), u8_ptr));
 
-        // regions[i] = (_2, size, compare);
+        // regions[i] = (_2, size, id, is_ref);
         let pair = new_local(body, pair_ty);
         let fields: IndexVec<_, _> = IndexVec::from_raw(vec![
             Operand::Move(ptr.into()),
             usize_const(region.size),
-            bool_const(region.compare),
+            u32_const(region.id),
+            bool_const(region.is_ref),
         ]);
         assign(pair.into(), Rvalue::Aggregate(Box::new(AggregateKind::Tuple), fields));
         let element = Place::from(array).project_deeper(
