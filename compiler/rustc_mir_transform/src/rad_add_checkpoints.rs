@@ -283,7 +283,7 @@ fn emit_await<'tcx>(
         emit_regions_call(
             tcx,
             body,
-            site.new_block(arm),
+            SuspendSite { block: arm, state },
             this,
             &runtime.restore,
             state,
