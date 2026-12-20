@@ -11,12 +11,21 @@ use super::suspend_site::SuspendSite;
 /// Must match the runtime's MAX_IDS const
 const MAX_IDS: u32 = 512;
 
+/// Packed into a tag to when it is a reference slot
+const REF_TAG: u32 = 1 << 31;
+
 pub(crate) struct Region<'tcx> {
     pub place: Place<'tcx>,
     pub ty: Ty<'tcx>,
     pub size: u64,
     pub id: u32,
     pub is_ref: bool,
+}
+
+impl Region<'_> {
+    pub(crate) fn tag(&self) -> u32 {
+        self.id | if self.is_ref { REF_TAG } else { 0 }
+    }
 }
 
 pub(crate) struct Env<'tcx, 'a> {
@@ -250,9 +259,7 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
                 }
 
                 if !pointee.is_sized(self.tcx, self.typing_env) {
-                    if deep {
-                        self.warn(ty, &format!("points to unsized data: {SKIP_CHECKPOINT_MSG}"));
-                    }
+                    self.error(ty, &format!("points to unsized data: {SKIP_CHECKPOINT_MSG}"));
                     return;
                 }
 
@@ -328,7 +335,6 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
                 | ty::Int(_)
                 | ty::Uint(_)
                 | ty::Float(_)
-                | ty::FnPtr(..)
                 | ty::Pat(..)
         )
     }

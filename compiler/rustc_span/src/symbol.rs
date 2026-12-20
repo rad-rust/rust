@@ -1332,6 +1332,7 @@ symbols! {
         mem_drop,
         mem_forget,
         mem_size_const,
+        mem_size_of,
         mem_swap,
         mem_uninitialized,
         mem_variant_count,

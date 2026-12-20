@@ -7,8 +7,8 @@ use rustc_index::IndexVec;
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::*;
 use rustc_middle::ty::adjustment::PointerCoercion;
-use rustc_middle::ty::{CoroutineArgs, CoroutineArgsExt, Ty, TyCtxt};
-use rustc_span::{Span, Spanned};
+use rustc_middle::ty::{self, CoroutineArgs, CoroutineArgsExt, GenericArg, Ty, TyCtxt};
+use rustc_span::{Span, Spanned, sym};
 
 use super::rad_protected::locate_stmts::{Locations, ResolvedLocations};
 use super::rad_protected::logger::Logger;
@@ -383,7 +383,85 @@ fn emit_regions_call<'tcx>(
         func.name
     ));
 
-    let (slice_ref, stmts) = build_regions(tcx, body, &regions);
+    let (slice_ref, mut stmts) = build_regions(tcx, body, &regions);
+
+    let usize_const = |v: u64| {
+        let scalar = Scalar::from_target_usize(v, &tcx);
+        Operand::const_from_scalar(tcx, tcx.types.usize, scalar, span)
+    };
+    let has_refs = regions.iter().any(|r| r.is_ref);
+    let flash_constant = if has_refs { find_flash_anchor(tcx, body) } else { None };
+    let (future_addr, future_size, flash_addr, size_of_call) = if has_refs {
+        let future_ty = this.ty(&body.local_decls, tcx).ty;
+
+        let mut assign = |place: Place<'tcx>, rvalue: Rvalue<'tcx>| {
+            let kind = StatementKind::Assign(Box::new((place, rvalue)));
+            stmts.push(Statement::new(source_info, kind));
+        };
+
+        // future = &raw mut this as usize;
+        let raw = body
+            .local_decls
+            .push(LocalDecl::new(Ty::new_ptr(tcx, future_ty, Mutability::Mut), span));
+        let addr = body.local_decls.push(LocalDecl::new(tcx.types.usize, span));
+        assign(raw.into(), Rvalue::RawPtr(RawPtrKind::Mut, this));
+        assign(
+            addr.into(),
+            Rvalue::Cast(
+                CastKind::PointerExposeProvenance,
+                Operand::Move(raw.into()),
+                tcx.types.usize,
+            ),
+        );
+
+        // flash = &raw const *CONSTANT as usize;
+        let flash = match flash_constant {
+            Some(constant) => {
+                let ref_ty = constant.const_.ty();
+                let pointee = ref_ty.builtin_deref(true).unwrap();
+                let constant_ref = body.local_decls.push(LocalDecl::new(ref_ty, span));
+                let raw = body
+                    .local_decls
+                    .push(LocalDecl::new(Ty::new_ptr(tcx, pointee, Mutability::Not), span));
+                let flash = body.local_decls.push(LocalDecl::new(tcx.types.usize, span));
+                assign(
+                    constant_ref.into(),
+                    Rvalue::Use(Operand::Constant(Box::new(constant)), WithRetag::No),
+                );
+                assign(
+                    raw.into(),
+                    Rvalue::RawPtr(
+                        RawPtrKind::Const,
+                        Place::from(constant_ref).project_deeper(&[PlaceElem::Deref], tcx),
+                    ),
+                );
+                assign(
+                    flash.into(),
+                    Rvalue::Cast(
+                        CastKind::PointerExposeProvenance,
+                        Operand::Move(raw.into()),
+                        tcx.types.usize,
+                    ),
+                );
+                Operand::Move(flash.into())
+            }
+            None => usize_const(0),
+        };
+
+        let size_of_def = tcx
+            .get_diagnostic_item(sym::mem_size_of)
+            .ok_or("`core::mem::size_of` has no diagnostic item")?;
+        let size = body.local_decls.push(LocalDecl::new(tcx.types.usize, span));
+
+        (
+            Operand::Move(addr.into()),
+            Operand::Copy(size.into()),
+            flash,
+            Some((size_of_def, future_ty, size)),
+        )
+    } else {
+        (usize_const(0), usize_const(0), usize_const(0), None)
+    };
 
     let dest = body.local_decls.push(LocalDecl::new(func.ret_ty, span));
     let site_arg =
@@ -391,14 +469,16 @@ fn emit_regions_call<'tcx>(
 
     let args: Box<[Spanned<Operand<'tcx>>]> = Box::new([
         Spanned { node: site_arg, span },
+        Spanned { node: future_addr, span },
+        Spanned { node: future_size, span },
+        Spanned { node: flash_addr, span },
         Spanned { node: Operand::Move(slice_ref.into()), span },
     ]);
 
     let blocks = body.basic_blocks_mut();
     let old_return = blocks[site.block].terminator.take().unwrap();
-    blocks[site.block].statements.extend(stmts);
     let after = blocks.push(BasicBlockData::new(Some(old_return), false));
-    blocks[site.block].terminator = Some(Terminator {
+    let runtime_call = Terminator {
         source_info,
         kind: TerminatorKind::Call {
             func: Operand::function_handle(tcx, func.def_id, &[], span),
@@ -410,9 +490,63 @@ fn emit_regions_call<'tcx>(
             fn_span: span,
         },
         id: None,
-    });
+    };
+
+    match size_of_call {
+        None => {
+            blocks[site.block].statements.extend(stmts);
+            blocks[site.block].terminator = Some(runtime_call);
+        }
+        // site -> `size_of::<Self>()` -> build the list and call the runtime
+        Some((size_of_def, future_ty, size)) => {
+            let mut build = BasicBlockData::new(Some(runtime_call), false);
+            build.statements = stmts;
+            let build = blocks.push(build);
+
+            blocks[site.block].terminator = Some(Terminator {
+                source_info,
+                kind: TerminatorKind::Call {
+                    func: Operand::function_handle(
+                        tcx,
+                        size_of_def,
+                        &[GenericArg::from(future_ty)],
+                        span,
+                    ),
+                    args: Box::new([]),
+                    destination: size.into(),
+                    target: Some(build),
+                    unwind: UnwindAction::Continue,
+                    call_source: CallSource::Misc,
+                    fn_span: span,
+                },
+                id: None,
+            });
+        }
+    }
 
     Ok(RegionsCall { target: after, dest })
+}
+
+fn find_flash_anchor<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<ConstOperand<'tcx>> {
+    let typing_env = body.typing_env(tcx);
+
+    body.basic_blocks.iter().flat_map(|block| &block.statements).find_map(|statement| {
+        let StatementKind::Assign(assign) = &statement.kind else { return None };
+        let Rvalue::Use(Operand::Constant(constant), _) = &assign.1 else { return None };
+        let ty::Ref(_, pointee, Mutability::Not) = *constant.const_.ty().kind() else {
+            return None;
+        };
+
+        // Code inlined from other crates is skipped, since it can differ between the builds
+        let scope = &body.source_scopes[statement.source_info.scope];
+        if scope.inlined.is_some() || scope.inlined_parent_scope.is_some() {
+            return None;
+        }
+
+        // A zero sized or unsized pointee isn't a place in the image
+        let layout = tcx.layout_of(typing_env.as_query_input(pointee)).ok()?;
+        (layout.is_sized() && !layout.is_zst()).then(|| (**constant).clone())
+    })
 }
 
 fn build_regions<'tcx>(
@@ -440,14 +574,10 @@ fn build_regions<'tcx>(
         let scalar = Scalar::from_u32(v);
         Operand::const_from_scalar(tcx, tcx.types.u32, scalar, span)
     };
-    let bool_const = |b: bool| {
-        let scalar = Scalar::from_bool(b);
-        Operand::const_from_scalar(tcx, tcx.types.bool, scalar, span)
-    };
 
-    // let regions: [(*mut u8, usize, u32, bool); n];
+    // let regions: [(*mut u8, usize, u32); n];
     let u8_ptr = Ty::new_ptr(tcx, tcx.types.u8, Mutability::Mut);
-    let pair_ty = Ty::new_tup(tcx, &[u8_ptr, tcx.types.usize, tcx.types.u32, tcx.types.bool]);
+    let pair_ty = Ty::new_tup(tcx, &[u8_ptr, tcx.types.usize, tcx.types.u32]);
     let array_ty = Ty::new_array(tcx, pair_ty, n);
     let array = new_local(body, array_ty);
 
@@ -460,13 +590,12 @@ fn build_regions<'tcx>(
         let ptr = new_local(body, u8_ptr);
         assign(ptr.into(), Rvalue::Cast(CastKind::PtrToPtr, Operand::Move(raw.into()), u8_ptr));
 
-        // regions[i] = (_2, size, id, is_ref);
+        // regions[i] = (_2, size, tag);
         let pair = new_local(body, pair_ty);
         let fields: IndexVec<_, _> = IndexVec::from_raw(vec![
             Operand::Move(ptr.into()),
             usize_const(region.size),
-            u32_const(region.id),
-            bool_const(region.is_ref),
+            u32_const(region.tag()),
         ]);
         assign(pair.into(), Rvalue::Aggregate(Box::new(AggregateKind::Tuple), fields));
         let element = Place::from(array).project_deeper(

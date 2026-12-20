@@ -6,9 +6,9 @@ use core::task::{Context, Poll};
 pub type Regions<'a> = &'a [(*mut u8, usize, bool)];
 
 unsafe extern "Rust" {
-    fn __rad_checkpoint(site: u32, regions: Regions<'_>) -> bool;
-    fn __rad_await_effects(site: u32, regions: Regions<'_>);
-    fn __rad_restore(site: u32, regions: Regions<'_>);
+    fn __rad_checkpoint(site: u32, future: usize, future_size: usize, flash_anchor: usize, regions: Regions<'_>) -> bool;
+    fn __rad_await_effects(site: u32, future: usize, future_size: usize, flash_anchor: usize, regions: Regions<'_>);
+    fn __rad_restore(site: u32, future: usize, future_size: usize, flash_anchor: usize, regions: Regions<'_>);
     fn __rad_sync();
 }
 
@@ -18,20 +18,20 @@ pub struct Runtime;
 impl Runtime {
     #[stable(feature = "rad_protected", since = "1.95.0")]
     #[rustc_diagnostic_item = "checkpoint"]
-    pub fn checkpoint(site: u32, regions: Regions<'_>) -> bool {
-        unsafe { __rad_checkpoint(site, regions) }
+    pub fn checkpoint(site: u32, future: usize, future_size: usize, flash_anchor: usize, regions: Regions<'_>) -> bool {
+        unsafe { __rad_checkpoint(site, future, future_size, flash_anchor, regions) }
     }
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
     #[rustc_diagnostic_item = "await_effects"]
-    pub fn await_effects(site: u32, regions: Regions<'_>) {
-        unsafe { __rad_await_effects(site, regions) }
+    pub fn await_effects(site: u32, future: usize, future_size: usize, flash_anchor: usize, regions: Regions<'_>) {
+        unsafe { __rad_await_effects(site, future, future_size, flash_anchor, regions) }
     }
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
     #[rustc_diagnostic_item = "restore"]
-    pub fn restore(site: u32, regions: Regions<'_>) {
-        unsafe { __rad_restore(site, regions) }
+    pub fn restore(site: u32, future: usize, future_size: usize, flash_anchor: usize, regions: Regions<'_>) {
+        unsafe { __rad_restore(site, future, future_size, flash_anchor, regions) }
     }
 
     #[stable(feature = "rad_protected", since = "1.95.0")]
