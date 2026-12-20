@@ -136,24 +136,82 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
 
         for (slot, saved) in layout.field_tys.iter_enumerated() {
             let ty = saved.ty;
-            let chosen = objects.iter().find_map(|&(object, depth)| match object {
-                CheckpointObject::Saved(field, s) if s == slot => Some((field, depth)),
-                _ => None,
-            });
+            let depth = objects
+                .iter()
+                .filter_map(|&(object, depth)| match object {
+                    CheckpointObject::Saved(_, s) if s == slot => Some(depth),
+                    _ => None,
+                })
+                .max();
 
             self.head_ty = Some(ty);
-            self.emit = chosen.is_some();
 
-            let place = match chosen {
-                Some((field, _)) => this.project_deeper(
-                    &[PlaceElem::Downcast(None, self.site.state), PlaceElem::Field(field, ty)],
-                    self.tcx,
-                ),
-                None => this,
-            };
-            let deep = matches!(chosen, Some((_, Depth::Deep)));
-            self.regions(place, ty, deep, 0);
+            // A PSRAM write after an `.await` or a rollback can write to a Place that doesn't
+            // exist in the current state, so we need to search all variants to find the correct
+            // slot for it. Unchosen slots still walk `regions` so their IDs stay stable.
+            let mut place = this;
+            let mut emit = depth.is_some();
+            if emit {
+                let state = self.site.state;
+                let found = std::iter::once(state)
+                    .chain(layout.variant_fields.indices())
+                    .find_map(|variant| {
+                        let fields = layout.variant_fields[variant].iter_enumerated();
+                        let (field, _) = fields.into_iter().find(|&(_, &s)| s == slot)?;
+                        Some((variant, field))
+                    });
+
+                match found {
+                    Some((variant, field)) => {
+                        place = this.project_deeper(
+                            &[PlaceElem::Downcast(None, variant), PlaceElem::Field(field, ty)],
+                            self.tcx,
+                        );
+                    }
+                    None => {
+                        Logger::error(&format!(
+                            "state {}: no variant stores slot {slot:?}",
+                            state.as_usize()
+                        ));
+                        emit = false;
+                    }
+                }
+            }
+
+            self.emit = emit;
+            self.regions(place, ty, depth == Some(Depth::Deep), 0);
         }
+
+        // Stack locals take the IDs after the saved slots, in local order. Every local up to the
+        // highest chosen one is walked (emitting only the chosen ones), so a local gets the same
+        // IDs whichever objects a call asks for.
+        let body = self.body;
+        let last = objects
+            .iter()
+            .filter_map(|&(object, _)| match object {
+                CheckpointObject::Stack(local) => Some(local),
+                _ => None,
+            })
+            .max();
+
+        if let Some(last) = last {
+            for local in body.local_decls.indices().take_while(|&local| local <= last) {
+                let depth = objects
+                    .iter()
+                    .filter_map(|&(object, depth)| match object {
+                        CheckpointObject::Stack(l) if l == local => Some(depth),
+                        _ => None,
+                    })
+                    .max();
+
+                let ty = body.local_decls[local].ty;
+                self.head_ty = Some(ty);
+                self.emit = depth.is_some();
+                self.regions(local.into(), ty, depth == Some(Depth::Deep), 0);
+            }
+        }
+
+        // `CheckpointObject::Outside` lives outside the coroutine and is never checkpointed
     }
 
     fn regions(&mut self, place: Place<'tcx>, ty: Ty<'tcx>, deep: bool, depth: u8) {
@@ -188,6 +246,7 @@ impl<'tcx, 'a> Env<'tcx, 'a> {
             // Unsized, size of 0, or no layout: early exit above
             ty::Str
             | ty::Slice(_)
+            | ty::View(..)
             | ty::Dynamic(..)
             | ty::Foreign(_)
             | ty::Never

@@ -516,7 +516,7 @@ pub mod mem {
     // region:offset_of
     pub macro offset_of($Container:ty, $($fields:expr)+ $(,)?) {
         // The `{}` is for better error messages
-        {builtin # offset_of($Container, $($fields)+)}
+        {k#offset_of($Container, $($fields)+)}
     }
     // endregion:offset_of
 }
@@ -1317,7 +1317,7 @@ pub mod range {
 pub mod cmp {
     use crate::marker::PointeeSized;
 
-    #[lang = "eq"]
+    #[lang = "partial_eq"]
     pub trait PartialEq<Rhs: PointeeSized = Self>: PointeeSized {
         fn eq(&self, other: &Rhs) -> bool;
         fn ne(&self, other: &Rhs) -> bool {
@@ -1325,6 +1325,7 @@ pub mod cmp {
         }
     }
 
+    #[lang = "eq"]
     pub trait Eq: PartialEq<Self> + PointeeSized {}
 
     // region:builtin_impls
@@ -1796,6 +1797,13 @@ pub mod async_iter {
         type Item;
 
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>;
+    }
+
+    impl<T> Poll<Option<T>> {
+        #[lang = "AsyncGenReady"]
+        pub fn async_gen_ready(t: T) -> Self {
+            Poll::Ready(Some(t))
+        }
     }
 }
 // endregion:async_iterator
@@ -2304,7 +2312,7 @@ mod macros {
     // region:deref_pat
     #[allow_internal_unstable(builtin_syntax)]
     pub macro deref($pat:pat) {
-        builtin # deref($pat)
+        k#deref($pat)
     }
     // endregion:deref_pat
 }

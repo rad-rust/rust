@@ -28,7 +28,7 @@ mod retag;
 mod rvalue;
 mod statement;
 
-pub use self::block::store_cast;
+pub use self::block::{intrinsic_return_struct_fields, store_cast, store_intrinsic_return_struct};
 use self::debuginfo::{FunctionDebugContext, PerLocalVarDebugInfo};
 use self::operand::{OperandRef, OperandValue};
 use self::place::PlaceRef;
@@ -54,7 +54,7 @@ pub struct FunctionCx<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> {
 
     mir: &'tcx mir::Body<'tcx>,
 
-    debug_context: Option<FunctionDebugContext<'tcx, Bx::DIScope, Bx::DILocation>>,
+    debug_context: Option<FunctionDebugContext<Bx::DIScope, Bx::DILocation>>,
 
     llfn: Bx::Function,
 
@@ -98,9 +98,8 @@ pub struct FunctionCx<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> {
     /// block, indexed by the cleanup block that is the funclet's head.
     terminate_blocks: IndexVec<mir::BasicBlock, Option<(Bx::BasicBlock, UnwindTerminateReason)>>,
 
-    /// A bool flag for each basic block indicating whether it is a cold block.
     /// A cold block is a block that is unlikely to be executed at runtime.
-    cold_blocks: IndexVec<mir::BasicBlock, bool>,
+    cold_blocks: DenseBitSet<mir::BasicBlock>,
 
     nop_landing_pads: DenseBitSet<mir::BasicBlock>,
 
@@ -161,6 +160,7 @@ enum LocalRef<'tcx, V> {
     PendingOperand,
 }
 
+#[derive(Debug)]
 pub enum IntrinsicResult<'tcx, V> {
     /// This intrinsic created an operand without using the `result_place` argument.
     ///
@@ -233,7 +233,7 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
 
     if mir::traversal::mono_reachable(&mir, tcx, instance).any(|(bb, block)| {
         (block.is_cleanup && !nop_landing_pads.contains(bb))
-            || matches!(block.terminator().unwind(), Some(mir::UnwindAction::Terminate(_)))
+            || matches!(block.terminator.unwind(), Some(mir::UnwindAction::Terminate(_)))
     }) {
         start_bx.set_personality_fn(cx.eh_personality());
     }
@@ -296,7 +296,7 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
             let block = &mir.basic_blocks[next];
             let successors = block.mono_successors(tcx, instance);
 
-            if let Some(mir::UnwindAction::Cleanup(target)) = block.terminator().unwind()
+            if let Some(mir::UnwindAction::Cleanup(target)) = block.terminator.unwind()
                 && fx.nop_landing_pads.contains(*target)
             {
                 // This edge will not be followed when we actually codegen, so skip generating it here.
@@ -402,7 +402,7 @@ fn optimize_use_clone<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
                 target,
                 call_source: mir::CallSource::Use,
                 ..
-            } = &bb.terminator().kind
+            } = &bb.terminator.kind
             else {
                 continue;
             };
@@ -426,7 +426,7 @@ fn optimize_use_clone<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
             let destination_block = target.unwrap();
 
             bb.statements.push(mir::Statement::new(
-                bb.terminator().source_info,
+                bb.terminator.source_info,
                 mir::StatementKind::Assign(Box::new((
                     *destination,
                     mir::Rvalue::Use(
@@ -438,7 +438,7 @@ fn optimize_use_clone<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
                 ))),
             ));
 
-            bb.terminator_mut().kind = mir::TerminatorKind::goto(destination_block);
+            bb.terminator.kind = mir::TerminatorKind::goto(destination_block);
         }
     }
 
@@ -572,7 +572,7 @@ fn arg_local_refs<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
                     // FIXME: lifetimes
                     let mut needs_alloca = mode == IndirectMode::AmdgpuKernelArg;
                     if let Some(pointee_align) = attrs.pointee_align
-                        && pointee_align < arg.layout.align.abi
+                        && pointee_align < arg.layout.align
                     {
                         needs_alloca = true;
                     }
@@ -668,15 +668,15 @@ fn arg_local_refs<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
 fn find_cold_blocks<'tcx>(
     tcx: TyCtxt<'tcx>,
     mir: &mir::Body<'tcx>,
-) -> IndexVec<mir::BasicBlock, bool> {
+) -> DenseBitSet<mir::BasicBlock> {
     let local_decls = &mir.local_decls;
 
-    let mut cold_blocks: IndexVec<mir::BasicBlock, bool> =
-        IndexVec::from_elem(false, &mir.basic_blocks);
+    let mut cold_blocks: DenseBitSet<mir::BasicBlock> =
+        DenseBitSet::new_empty(mir.basic_blocks.len());
 
     // Traverse all basic blocks from end of the function to the start.
     for (bb, bb_data) in traversal::postorder(mir) {
-        let terminator = bb_data.terminator();
+        let terminator = &bb_data.terminator;
 
         match terminator.kind {
             // If a BB ends with a call to a cold function, mark it as cold.
@@ -686,13 +686,13 @@ fn find_cold_blocks<'tcx>(
                     && let attrs = tcx.codegen_fn_attrs(def_id)
                     && attrs.flags.contains(CodegenFnAttrFlags::COLD) =>
             {
-                cold_blocks[bb] = true;
+                cold_blocks.insert(bb);
                 continue;
             }
 
             // If a BB ends with an `unreachable`, also mark it as cold.
             mir::TerminatorKind::Unreachable => {
-                cold_blocks[bb] = true;
+                cold_blocks.insert(bb);
                 continue;
             }
 
@@ -702,10 +702,10 @@ fn find_cold_blocks<'tcx>(
         // If all successors of a BB are cold and there's at least one of them, mark this BB as cold
         let mut succ = terminator.successors();
         if let Some(first) = succ.next()
-            && cold_blocks[first]
-            && succ.all(|s| cold_blocks[s])
+            && cold_blocks.contains(first)
+            && succ.all(|s| cold_blocks.contains(s))
         {
-            cold_blocks[bb] = true;
+            cold_blocks.insert(bb);
         }
     }
 

@@ -20,8 +20,8 @@ use rustc_attr_ir::{AttrArgs, AttrItem, Attribute, AttributeKind, PrintAttribute
 use rustc_hir as hir;
 use rustc_hir::{
     BindingMode, ByRef, ConstArg, ConstArgExprField, ConstArgKind, GenericArg, GenericBound,
-    GenericParam, GenericParamKind, HirId, ImplicitSelfKind, LifetimeParamKind, Node, PatKind,
-    PreciseCapturingArg, RangeEnd, Term, TyFieldPath, TyPatKind,
+    GenericParam, GenericParamKind, HirId, ImplicitSelfKind, LifetimeParamKind, Node, Param,
+    PatKind, PreciseCapturingArg, RangeEnd, Term, TyFieldPath, TyPatKind,
 };
 use rustc_span::source_map::SourceMap;
 use rustc_span::{DUMMY_SP, FileName, Ident, Span, Spanned, Symbol, kw, sym};
@@ -63,7 +63,7 @@ impl PpAnn for &dyn rustc_hir::intravisit::HirTyCtxt<'_> {
             Nested::TraitItem(id) => state.print_trait_item(self.hir_trait_item(id)),
             Nested::ImplItem(id) => state.print_impl_item(self.hir_impl_item(id)),
             Nested::ForeignItem(id) => state.print_foreign_item(self.hir_foreign_item(id)),
-            Nested::Body(id) => state.print_expr(&self.hir_body(id).value),
+            Nested::Body(id) => state.print_expr(self.hir_body(id).value),
             Nested::BodyParamPat(id, i) => state.print_pat(self.hir_body(id).params[i].pat),
         }
     }
@@ -101,15 +101,8 @@ impl<'a> State<'a> {
     /// actual style of the attribute.
     fn print_attribute_as_style(&mut self, attr: &Attribute, style: ast::AttrStyle) {
         match &attr {
-            Attribute::Unparsed(unparsed) => {
-                self.maybe_print_comment(unparsed.span.lo());
-                match style {
-                    ast::AttrStyle::Inner => self.word("#!["),
-                    ast::AttrStyle::Outer => self.word("#["),
-                }
-                self.print_attr_item(&unparsed, unparsed.span);
-                self.word("]");
-                self.hardbreak()
+            Attribute::Tool { item: unparsed, .. } | Attribute::DeriveHelper(unparsed) => {
+                self.print_attritem_as_style(unparsed, style)
             }
             Attribute::Parsed(AttributeKind::DocComment { kind, comment, .. }) => {
                 self.word(rustc_ast_pretty::pprust::state::doc_comment_to_string(
@@ -127,6 +120,17 @@ impl<'a> State<'a> {
                 self.hardbreak()
             }
         }
+    }
+
+    fn print_attritem_as_style(&mut self, attr: &AttrItem, style: ast::AttrStyle) {
+        self.maybe_print_comment(attr.span.lo());
+        match style {
+            ast::AttrStyle::Inner => self.word("#!["),
+            ast::AttrStyle::Outer => self.word("#["),
+        }
+        self.print_attr_item(&attr, attr.span);
+        self.word("]");
+        self.hardbreak()
     }
 
     fn print_attr_item(&mut self, item: &AttrItem, span: Span) {
@@ -216,8 +220,6 @@ impl<'a> State<'a> {
             Node::Crate(..) => panic!("cannot print Crate"),
             Node::WherePredicate(pred) => self.print_where_predicate(pred),
             Node::NestedUseTree(tree) => self.print_use_tree(tree),
-            Node::TestBinderForall(_) => panic!("cannot print Node::TestBinderForall"),
-            Node::TestBinderExists(_) => panic!("cannot print Node::TestBinderExists"),
             Node::TestBinderBoundTypeConstraint(_) => {
                 panic!("cannot print Node::TestBinderBoundTypeConstraint")
             }
@@ -313,6 +315,10 @@ where
 
 pub fn attribute_to_string(ann: &dyn PpAnn, attr: &Attribute) -> String {
     to_string(ann, |s| s.print_attribute_as_style(attr, ast::AttrStyle::Outer))
+}
+
+pub fn attritem_to_string(ann: &dyn PpAnn, attr: &AttrItem) -> String {
+    to_string(ann, |s| s.print_attritem_as_style(attr, ast::AttrStyle::Outer))
 }
 
 pub fn ty_to_string(ann: &dyn PpAnn, ty: &hir::Ty<'_>) -> String {
@@ -511,14 +517,15 @@ impl<'a> State<'a> {
         self.maybe_print_comment(item.span.lo());
         self.print_attrs(self.attrs(item.hir_id()));
         match item.kind {
-            hir::ForeignItemKind::Fn(sig, arg_idents, generics) => {
+            hir::ForeignItemKind::Fn(sig, params, generics) => {
                 let (cb, ib) = self.head("");
                 self.print_fn(
                     sig.header,
                     Some(item.ident.name),
                     generics,
                     sig.decl,
-                    arg_idents,
+                    &[],
+                    params,
                     None,
                 );
                 self.end(ib);
@@ -652,7 +659,15 @@ impl<'a> State<'a> {
             }
             hir::ItemKind::Fn { ident, sig, generics, body, .. } => {
                 let (cb, ib) = self.head("");
-                self.print_fn(sig.header, Some(ident.name), generics, sig.decl, &[], Some(body));
+                self.print_fn(
+                    sig.header,
+                    Some(ident.name),
+                    generics,
+                    sig.decl,
+                    &[],
+                    &[],
+                    Some(body),
+                );
                 self.word(" ");
                 self.end(ib);
                 self.end(cb);
@@ -973,10 +988,10 @@ impl<'a> State<'a> {
         ident: Ident,
         m: &hir::FnSig<'_>,
         generics: &hir::Generics<'_>,
-        arg_idents: &[Option<Ident>],
+        params: &[Param<'_>],
         body_id: Option<hir::BodyId>,
     ) {
-        self.print_fn(m.header, Some(ident.name), generics, m.decl, arg_idents, body_id);
+        self.print_fn(m.header, Some(ident.name), generics, m.decl, &[], params, body_id);
     }
 
     fn print_trait_item(&mut self, ti: &hir::TraitItem<'_>) {
@@ -988,8 +1003,8 @@ impl<'a> State<'a> {
             hir::TraitItemKind::Const(ty, default) => {
                 self.print_associated_const(ti.ident, ti.generics, ty, default);
             }
-            hir::TraitItemKind::Fn(ref sig, hir::TraitFn::Required(arg_idents)) => {
-                self.print_method_sig(ti.ident, sig, ti.generics, arg_idents, None);
+            hir::TraitItemKind::Fn(ref sig, hir::TraitFn::Required(params)) => {
+                self.print_method_sig(ti.ident, sig, ti.generics, params, None);
                 self.word(";");
             }
             hir::TraitItemKind::Fn(ref sig, hir::TraitFn::Provided(body)) => {
@@ -2272,7 +2287,9 @@ impl<'a> State<'a> {
         name: Option<Symbol>,
         generics: &hir::Generics<'_>,
         decl: &hir::FnDecl<'_>,
+        // Will take from one of these three for the param names
         arg_idents: &[Option<Ident>],
+        params: &[hir::Param<'_>],
         body_id: Option<hir::BodyId>,
     ) {
         self.print_fn_header_info(header);
@@ -2300,6 +2317,10 @@ impl<'a> State<'a> {
                         s.word(":");
                         s.space();
                     }
+                } else if let Some(param) = params.get(i) {
+                    s.print_param(param);
+                    s.word(":");
+                    s.space();
                 } else if let Some(body_id) = body_id {
                     s.ann.nested(s, Nested::BodyParamPat(body_id, i));
                     s.word(":");
@@ -2610,6 +2631,7 @@ impl<'a> State<'a> {
             generics,
             decl,
             arg_idents,
+            &[],
             None,
         );
         self.end(ib);

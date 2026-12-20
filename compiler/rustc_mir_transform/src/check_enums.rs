@@ -47,7 +47,9 @@ impl<'tcx> crate::MirPass<'tcx> for CheckEnums {
 
                 for check in finder.into_found_enums() {
                     debug!("Inserting enum check");
-                    let new_block = split_block(basic_blocks, location);
+                    // Note: this split inserts a Goto(new_block) terminator,
+                    // which we later overwrite when we insert the check.
+                    let new_block = split_block(basic_blocks, location, source_info);
 
                     match check {
                         EnumCheckType::Direct { op_size, .. }
@@ -60,11 +62,6 @@ impl<'tcx> crate::MirPass<'tcx> for CheckEnums {
                                 source_info.span,
                                 "cannot build enum discriminant from zero-sized type",
                             );
-                            basic_blocks[block].terminator = Some(Terminator {
-                                source_info,
-                                kind: TerminatorKind::goto(new_block),
-                                id: None,
-                            });
                         }
                         EnumCheckType::Direct { source_op, discr, op_size, valid_discrs } => {
                             insert_direct_enum_check(
@@ -241,17 +238,22 @@ impl<'a, 'tcx> Visitor<'tcx> for EnumFinder<'a, 'tcx> {
 fn split_block(
     basic_blocks: &mut IndexVec<BasicBlock, BasicBlockData<'_>>,
     location: Location,
+    source_info: SourceInfo,
 ) -> BasicBlock {
-    let block_data = &mut basic_blocks[location.block];
+    basic_blocks.push_with(|new_block_idx, basic_blocks| {
+        let block_data = &mut basic_blocks[location.block];
 
-    // Drain every statement after this one and move the current terminator to a new basic block.
-    let new_block = BasicBlockData::new_stmts(
-        block_data.statements.split_off(location.statement_index),
-        block_data.terminator.take(),
-        block_data.is_cleanup,
-    );
+        // Drain every statement after this one
+        let remaining_stmts = block_data.statements.split_off(location.statement_index);
 
-    basic_blocks.push(new_block)
+        // replace the old terminator with a goto to the new block
+        let new_terminator =
+            Terminator { source_info, kind: TerminatorKind::goto(new_block_idx), id: None };
+        let old_terminator = std::mem::replace(&mut block_data.terminator, new_terminator);
+
+        // move the old terminator to the new basic block
+        BasicBlockData::new_stmts(remaining_stmts, old_terminator, block_data.is_cleanup)
+    })
 }
 
 /// Inserts the cast of an operand (any type) to a u128 value that holds the discriminant value.
@@ -336,6 +338,7 @@ fn insert_discr_cast_to_u128<'tcx>(
     discr
 }
 
+// note: This function replaces the current_block terminator.
 fn insert_direct_enum_check<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_decls: &mut IndexVec<Local, LocalDecl<'tcx>>,
@@ -348,8 +351,33 @@ fn insert_direct_enum_check<'tcx>(
     source_info: SourceInfo,
     new_block: BasicBlock,
 ) {
+    // Local for masked out bits of the discriminant type.
+    let discr_masked =
+        local_decls.push(LocalDecl::with_source_info(tcx.types.u128, source_info)).into();
+
     // Insert a new target block that is branched to in case of an invalid discriminant.
-    let invalid_discr_block_data = BasicBlockData::new(None, false);
+    let invalid_discr_block_data = BasicBlockData::new(
+        Terminator {
+            source_info,
+            kind: TerminatorKind::Assert {
+                cond: Operand::Constant(Box::new(ConstOperand {
+                    span: source_info.span,
+                    user_ty: None,
+                    const_: Const::Val(ConstValue::from_bool(false), tcx.types.bool),
+                })),
+                expected: true,
+                target: new_block,
+                msg: Box::new(AssertKind::InvalidEnumConstruction(Operand::Copy(discr_masked))),
+                // This calls panic_invalid_enum_construction, which is #[rustc_nounwind].
+                // We never want to insert an unwind into unsafe code, because unwinding could
+                // make a failing UB check turn into much worse UB when we start unwinding.
+                unwind: UnwindAction::Unreachable,
+            },
+            id: None,
+        },
+        false,
+    );
+
     let invalid_discr_block = basic_blocks.push(invalid_discr_block_data);
     let block_data = &mut basic_blocks[current_block];
     let discr_place = insert_discr_cast_to_u128(
@@ -365,8 +393,6 @@ fn insert_direct_enum_check<'tcx>(
 
     // Mask out the bits of the discriminant type.
     let mask = discr.size.unsigned_int_max();
-    let discr_masked =
-        local_decls.push(LocalDecl::with_source_info(tcx.types.u128, source_info)).into();
     let rvalue = Rvalue::BinaryOp(
         BinOp::BitAnd,
         Box::new((
@@ -383,7 +409,7 @@ fn insert_direct_enum_check<'tcx>(
         .push(Statement::new(source_info, StatementKind::Assign(Box::new((discr_masked, rvalue)))));
 
     // Branch based on the discriminant value.
-    block_data.terminator = Some(Terminator {
+    block_data.terminator = Terminator {
         source_info,
         kind: TerminatorKind::SwitchInt {
             discr: Operand::Copy(discr_masked),
@@ -395,29 +421,10 @@ fn insert_direct_enum_check<'tcx>(
             ),
         },
         id: None,
-    });
-
-    // Abort in case of an invalid enum discriminant.
-    basic_blocks[invalid_discr_block].terminator = Some(Terminator {
-        source_info,
-        kind: TerminatorKind::Assert {
-            cond: Operand::Constant(Box::new(ConstOperand {
-                span: source_info.span,
-                user_ty: None,
-                const_: Const::Val(ConstValue::from_bool(false), tcx.types.bool),
-            })),
-            expected: true,
-            target: new_block,
-            msg: Box::new(AssertKind::InvalidEnumConstruction(Operand::Copy(discr_masked))),
-            // This calls panic_invalid_enum_construction, which is #[rustc_nounwind].
-            // We never want to insert an unwind into unsafe code, because unwinding could
-            // make a failing UB check turn into much worse UB when we start unwinding.
-            unwind: UnwindAction::Unreachable,
-        },
-        id: None,
-    });
+    };
 }
 
+// Note: this function replaces the block's terminator
 fn insert_uninhabited_enum_check<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_decls: &mut IndexVec<Local, LocalDecl<'tcx>>,
@@ -442,7 +449,7 @@ fn insert_uninhabited_enum_check<'tcx>(
         ))),
     ));
 
-    block_data.terminator = Some(Terminator {
+    block_data.terminator = Terminator {
         source_info,
         kind: TerminatorKind::Assert {
             cond: Operand::Copy(is_ok),
@@ -461,9 +468,10 @@ fn insert_uninhabited_enum_check<'tcx>(
             unwind: UnwindAction::Unreachable,
         },
         id: None,
-    });
+    };
 }
 
+// Note: this function replaces the block's terminator.
 fn insert_niche_check<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_decls: &mut IndexVec<Local, LocalDecl<'tcx>>,
@@ -526,7 +534,7 @@ fn insert_niche_check<'tcx>(
         ))),
     ));
 
-    block_data.terminator = Some(Terminator {
+    block_data.terminator = Terminator {
         source_info,
         kind: TerminatorKind::Assert {
             cond: Operand::Copy(is_ok),
@@ -539,5 +547,5 @@ fn insert_niche_check<'tcx>(
             unwind: UnwindAction::Unreachable,
         },
         id: None,
-    });
+    };
 }

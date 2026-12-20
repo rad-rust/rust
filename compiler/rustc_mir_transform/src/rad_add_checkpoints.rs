@@ -195,8 +195,9 @@ fn emit_await<'tcx>(
     // Move the jump into the poll loop to its own block, so that every interval's handler can end there
     let head = locations.loop_head.unwrap().block;
     let blocks = body.basic_blocks_mut();
-    let into_loop = blocks[head].terminator.take().unwrap();
-    let join = blocks.push(BasicBlockData::new(Some(into_loop), false));
+    let join = blocks.next_index();
+    let into_loop = std::mem::replace(&mut blocks[head].terminator, goto(join));
+    blocks.push(BasicBlockData::new(into_loop, false));
     let ok = body.local_decls.push(LocalDecl::new(tcx.types.bool, span));
 
     // Throw an error when no interval of this `.await` starts at the current state
@@ -204,7 +205,7 @@ fn emit_await<'tcx>(
         Operand::const_from_scalar(tcx, tcx.types.u32, Scalar::from_u32(site.state.as_u32()), span);
     let never = body.local_decls.push(LocalDecl::new(tcx.types.never, span));
     let bad_state = body.basic_blocks_mut().push(BasicBlockData::new(
-        Some(Terminator {
+        Terminator {
             source_info,
             kind: TerminatorKind::Call {
                 func: Operand::function_handle(tcx, runtime.bad_state, &[], span),
@@ -216,7 +217,7 @@ fn emit_await<'tcx>(
                 fn_span: span,
             },
             id: None,
-        }),
+        },
         false,
     ));
 
@@ -224,7 +225,7 @@ fn emit_await<'tcx>(
     let mut compares = Vec::new();
     let mut intervals = Vec::new();
     for &(from, plan) in group {
-        let arm = body.basic_blocks_mut().push(BasicBlockData::new(Some(goto(join)), false));
+        let arm = body.basic_blocks_mut().push(BasicBlockData::new(goto(join), false));
         // Emit the compare checkpoint that sends this interval's writes to the other core
         let compare_call = emit_regions_call(
             tcx,
@@ -252,14 +253,14 @@ fn emit_await<'tcx>(
     let read = StatementKind::Assign(Box::new((discr.into(), Rvalue::Discriminant(this))));
     let blocks = body.basic_blocks_mut();
     blocks[head].statements.push(Statement::new(source_info, read));
-    blocks[head].terminator = Some(Terminator {
+    blocks[head].terminator = Terminator {
         source_info,
         kind: TerminatorKind::SwitchInt {
             discr: Operand::Copy(discr.into()),
             targets: SwitchTargets::new(compares.into_iter(), bad_state),
         },
         id: None,
-    });
+    };
 
     // Make the rollback block that calls the restore runtime function
     let mut rollbacks = Vec::new();
@@ -270,45 +271,55 @@ fn emit_await<'tcx>(
             IntervalStart::Await(index) => restore_sites[index + 1],
         };
 
-        let arm =
-            body.basic_blocks_mut().push(BasicBlockData::new(Some(goto(restore_site)), false));
+        let mut arm = BasicBlockData::new(goto(restore_site), false);
+        for &(object, _) in &plan.restore_writes {
+            if let CheckpointObject::Stack(local) = object {
+                // We need to keep the local alive so we can restore to it
+                arm.statements.push(Statement::new(source_info, StatementKind::StorageLive(local)));
+            }
+        }
+
+        let arm = body.basic_blocks_mut().push(arm);
         emit_regions_call(
             tcx,
             body,
-            site.new_block(arm),
+            SuspendSite { block: arm, state },
             this,
             &runtime.restore,
             state,
-            &plan.interval_writes,
+            &plan.restore_writes,
         )?;
         rollbacks.push((state.as_u32().into(), arm));
     }
 
     // Add the rollback block to the MIR body
     let rollback = body.basic_blocks_mut().push(BasicBlockData::new(
-        Some(Terminator {
+        Terminator {
             source_info,
             kind: TerminatorKind::SwitchInt {
                 discr: Operand::Move(discr.into()),
                 targets: SwitchTargets::new(rollbacks.into_iter(), bad_state),
             },
             id: None,
-        }),
+        },
         false,
     ));
 
     // Change the join block to either roll back when the other core rejects the interval, or go on into the poll loop otherwise
     let blocks = body.basic_blocks_mut();
-    let into_loop = blocks[join].terminator.take().unwrap();
-    let accepted = blocks.push(BasicBlockData::new(Some(into_loop), false));
-    blocks[join].terminator = Some(Terminator {
-        source_info,
-        kind: TerminatorKind::SwitchInt {
-            discr: Operand::Move(ok.into()),
-            targets: SwitchTargets::new([(0, rollback)].into_iter(), accepted),
+    let accepted = blocks.next_index();
+    let into_loop = std::mem::replace(
+        &mut blocks[join].terminator,
+        Terminator {
+            source_info,
+            kind: TerminatorKind::SwitchInt {
+                discr: Operand::Move(ok.into()),
+                targets: SwitchTargets::new([(0, rollback)].into_iter(), accepted),
+            },
+            id: None,
         },
-        id: None,
-    });
+    );
+    blocks.push(BasicBlockData::new(into_loop, false));
     Ok(())
 }
 
@@ -334,23 +345,22 @@ fn emit_restore_site<'tcx>(
 }
 
 fn split_at<'tcx>(_tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>, location: &Location) {
-    let fallback = SourceInfo::outermost(body.span);
     let blocks = body.basic_blocks_mut();
+    let tail = blocks.next_index();
     let head = &mut blocks[location.block];
     let tail_statements = head.statements.split_off(location.statement_index);
-    let old_terminator = head.terminator.take();
     let is_cleanup = head.is_cleanup;
-    let source_info = old_terminator.as_ref().map_or(fallback, |t| t.source_info);
+    let source_info = head.terminator.source_info;
+    let old_terminator = std::mem::replace(
+        &mut head.terminator,
+        Terminator {
+            source_info,
+            kind: TerminatorKind::Goto { target: tail, loop_hint_attrs: ThinVec::new() },
+            id: None,
+        },
+    );
 
-    let mut tail = BasicBlockData::new(old_terminator, is_cleanup);
-    tail.statements = tail_statements;
-    let tail = blocks.push(tail);
-
-    blocks[location.block].terminator = Some(Terminator {
-        source_info,
-        kind: TerminatorKind::Goto { target: tail, loop_hint_attrs: ThinVec::new() },
-        id: None,
-    });
+    blocks.push(BasicBlockData::new_stmts(tail_statements, old_terminator, is_cleanup));
 }
 
 struct RegionsCall {
@@ -476,8 +486,11 @@ fn emit_regions_call<'tcx>(
     ]);
 
     let blocks = body.basic_blocks_mut();
-    let old_return = blocks[site.block].terminator.take().unwrap();
-    let after = blocks.push(BasicBlockData::new(Some(old_return), false));
+    // A block's terminator is no longer optional, so the site's return is swapped out for a
+    // placeholder and moved into `after`, where it runs once the runtime call returns
+    let placeholder = Terminator { source_info, kind: TerminatorKind::Unreachable, id: None };
+    let old_return = std::mem::replace(&mut blocks[site.block].terminator, placeholder);
+    let after = blocks.push(BasicBlockData::new(old_return, false));
     let runtime_call = Terminator {
         source_info,
         kind: TerminatorKind::Call {
@@ -495,15 +508,15 @@ fn emit_regions_call<'tcx>(
     match size_of_call {
         None => {
             blocks[site.block].statements.extend(stmts);
-            blocks[site.block].terminator = Some(runtime_call);
+            blocks[site.block].terminator = runtime_call;
         }
         // site -> `size_of::<Self>()` -> build the list and call the runtime
         Some((size_of_def, future_ty, size)) => {
-            let mut build = BasicBlockData::new(Some(runtime_call), false);
-            build.statements = stmts;
+            let mut build = BasicBlockData::new(runtime_call, false);
+            build.statements = stmts.into();
             let build = blocks.push(build);
 
-            blocks[site.block].terminator = Some(Terminator {
+            blocks[site.block].terminator = Terminator {
                 source_info,
                 kind: TerminatorKind::Call {
                     func: Operand::function_handle(
@@ -520,7 +533,7 @@ fn emit_regions_call<'tcx>(
                     fn_span: span,
                 },
                 id: None,
-            });
+            };
         }
     }
 

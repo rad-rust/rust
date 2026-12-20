@@ -7,8 +7,8 @@ macro_rules! late_lint_methods {
     ($macro:path, $args:tt) => (
         // `_post` methods are called *after* recursing into the node.
         $macro!($args, [
-            fn check_body(a: &'tcx rustc_hir::Body<'tcx>);
-            fn check_body_post(a: &'tcx rustc_hir::Body<'tcx>);
+            fn check_body(a: &rustc_hir::Body<'tcx>);
+            fn check_body_post(a: &rustc_hir::Body<'tcx>);
             fn check_crate();
             fn check_crate_post();
             fn check_mod(a: &'tcx rustc_hir::Mod<'tcx>, b: rustc_span::def_id::LocalModId);
@@ -148,6 +148,7 @@ macro_rules! early_lint_methods {
             fn check_expr_post(a: &rustc_ast::Expr);
             fn check_ty(a: &rustc_ast::Ty);
             fn check_generic_arg(a: &rustc_ast::GenericArg);
+            fn check_generic_args(a: &rustc_ast::GenericArgs);
             fn check_generic_param(a: &rustc_ast::GenericParam);
             fn check_generics(a: &rustc_ast::Generics);
             fn check_poly_trait_ref(a: &rustc_ast::PolyTraitRef);

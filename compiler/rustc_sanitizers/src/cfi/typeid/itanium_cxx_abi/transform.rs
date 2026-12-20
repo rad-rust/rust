@@ -145,7 +145,8 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
                         return t;
                     }
                     let variant = adt_def.non_enum_variant();
-                    let typing_env = ty::TypingEnv::post_analysis(self.tcx, variant.def_id);
+                    let typing_env =
+                        ty::TypingEnv::post_analysis_no_rigid_aliases(self.tcx, variant.def_id);
                     let field = variant.fields.iter().find(|field| {
                         let ty = self.tcx.type_of(field.did).instantiate_identity().skip_norm_wip();
                         let is_zst = self
@@ -157,7 +158,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
                     if let Some(field) = field {
                         let ty0 = self.tcx.normalize_erasing_regions(
                             ty::TypingEnv::fully_monomorphized(),
-                            field.ty(self.tcx, args),
+                            field.ty(self.tcx, *args),
                         );
                         // Generalize any repr(transparent) user-defined type that is either a
                         // pointer or reference, and either references itself or any other type that
@@ -226,6 +227,9 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
             ty::Bound(..) | ty::Error(..) | ty::Infer(..) | ty::Param(..) | ty::Placeholder(..) => {
                 bug!("fold_ty: unexpected `{:?}`", t.kind());
             }
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -253,6 +257,7 @@ fn trait_object_ty<'tcx>(tcx: TyCtxt<'tcx>, poly_trait_ref: ty::PolyTraitRef<'tc
         ty::ExistentialPredicate::Trait(ty::ExistentialTraitRef::erase_self_ty(tcx, trait_ref))
     });
     let mut assoc_predicates: Vec<_> = traits::supertraits(tcx, poly_trait_ref)
+        .map(Unnormalized::skip_norm_wip)
         .flat_map(|super_poly_trait_ref| {
             tcx.associated_items(super_poly_trait_ref.def_id())
                 .in_definition_order()
@@ -415,7 +420,7 @@ fn transform_drop_glue<'tcx>(tcx: TyCtxt<'tcx>, mut instance: Instance<'tcx>) ->
     let predicate = ty::ExistentialPredicate::Trait(ty::ExistentialTraitRef::new_from_args(
         tcx,
         trait_id,
-        ty::List::empty(),
+        ty::GenericArgs::empty(),
     ));
     let predicates = tcx.mk_poly_existential_predicates(&[ty::Binder::dummy(predicate)]);
     let self_ty = Ty::new_dynamic(tcx, predicates, tcx.lifetimes.re_erased);
@@ -657,11 +662,11 @@ pub(crate) fn transform_instance<'tcx>(
         // (i.e., type ids are encoded for them as is).
         ty::InstanceKind::Shim(ty::ShimKind::Clone(..)) => instance,
 
-        // FnPtrAsPtrShims and FnPtrFromPtrShims (i.e., compiler-generated `<T as FnPtr>::as_ptr`
+        // FnAddrAsPtrShims and FnPtrFromPtrShims (i.e., compiler-generated `<T as FnPtr>::as_ptr`
         // and `<T as FnPtr>::from_ptr` implementations): the FnPtr trait is not dyn compatible, so
         // they can not be called through a vtable and are not transformed (i.e., type ids are
         // encoded for them as is).
-        ty::InstanceKind::Shim(ty::ShimKind::FnPtrAsPtr(..) | ty::ShimKind::FnPtrFromPtr(..)) => {
+        ty::InstanceKind::Shim(ty::ShimKind::FnAddrAsPtr(..) | ty::ShimKind::FnPtrFromPtr(..)) => {
             instance
         }
 

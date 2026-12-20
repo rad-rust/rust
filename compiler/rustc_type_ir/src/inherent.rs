@@ -15,8 +15,8 @@ use crate::relate::Relate;
 use crate::solve::{AdtDestructorKind, SizedTraitKind};
 use crate::visit::{Flags, TypeSuperVisitable, TypeVisitable};
 use crate::{
-    self as ty, ClauseKind, CollectAndApply, Const, FieldInfo, Interner, PredicateKind, Region,
-    UpcastFrom,
+    self as ty, CallerBoundsAccessor, ClauseKind, CollectAndApply, Const, FieldInfo, Interner,
+    NoClauses, PredicateKind, Region, UpcastFrom,
 };
 
 #[rust_analyzer::prefer_underscore_import]
@@ -86,6 +86,8 @@ pub trait Ty<I: Interner<Ty = Self>>:
     fn new_error(interner: I, guar: I::ErrorGuaranteed) -> Self;
 
     fn new_adt(interner: I, adt_def: I::AdtDef, args: I::GenericArgs) -> Self;
+
+    fn new_view(interner: I, adt_def: I::AdtDef, args: I::GenericArgs, fields: I::Ty) -> Self;
 
     fn new_foreign(interner: I, def_id: I::ForeignId) -> Self;
 
@@ -202,6 +204,9 @@ pub trait Ty<I: Interner<Ty = Self>>:
             | ty::Placeholder(_)
             | ty::Infer(_)
             | ty::Error(_) => false,
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
     }
 }
@@ -397,9 +402,9 @@ pub trait GenericArgs<I: Interner<GenericArgs = Self>>:
         original_args: &[I::GenericArg],
     ) -> I::GenericArgs;
 
-    fn split_closure_args(self) -> ty::ClosureArgsParts<I>;
-    fn split_coroutine_closure_args(self) -> ty::CoroutineClosureArgsParts<I>;
-    fn split_coroutine_args(self) -> ty::CoroutineArgsParts<I>;
+    fn split_closure_args<'a>(&'a self) -> ty::ClosureArgsParts<'a, I>;
+    fn split_coroutine_closure_args<'a>(&'a self) -> ty::CoroutineClosureArgsParts<'a, I>;
+    fn split_coroutine_args<'a>(&'a self) -> ty::CoroutineArgsParts<'a, I>;
 
     fn as_closure(self) -> ty::ClosureArgs<I> {
         ty::ClosureArgs { args: self }
@@ -426,7 +431,7 @@ pub trait Predicate<I: Interner<Predicate = Self>>:
     + UpcastFrom<I, ty::ClauseKind<I>>
     + UpcastFrom<I, ty::Binder<I, ty::ClauseKind<I>>>
     + UpcastFrom<I, I::Clause>
-    + UpcastFrom<I, ty::NormalizesTo<I>>
+    + UpcastFrom<I, ty::SelectAssocCandidate<I>>
     + UpcastFrom<I, ty::TraitRef<I>>
     + UpcastFrom<I, ty::Binder<I, ty::TraitRef<I>>>
     + UpcastFrom<I, ty::TraitClause<I>>
@@ -453,8 +458,9 @@ pub trait Predicate<I: Interner<Predicate = Self>>:
             | PredicateKind::Coerce(_)
             | PredicateKind::Clause(ClauseKind::ConstEvaluatable(_))
             | PredicateKind::ConstEquate(_, _)
-            | PredicateKind::NormalizesTo(..)
+            | PredicateKind::SelectAssocCandidate(..)
             | PredicateKind::Ambiguous => true,
+            PredicateKind::Clause(ClauseKind::CompressedTrait(_)) => unreachable!(),
         }
     }
 }
@@ -586,7 +592,7 @@ pub trait AdtDef<I: Interner>: Copy + Debug + Hash + Eq {
 
 #[rust_analyzer::prefer_underscore_import]
 pub trait ParamEnv<I: Interner>: Copy + Debug + Hash + Eq + TypeFoldable<I> {
-    fn caller_bounds(self) -> impl Iterator<Item = I::Clause>;
+    fn caller_bounds(self) -> CallerBoundsAccessor<I, impl Iterator<Item = I::Clause>, NoClauses>;
 }
 
 #[rust_analyzer::prefer_underscore_import]
@@ -596,6 +602,8 @@ pub trait Features<I: Interner>: Copy {
     fn gca_const_items(self) -> bool;
 
     fn coroutine_clone(self) -> bool;
+
+    fn move_trait(self) -> bool;
 
     fn feature_bound_holds_in_crate(self, symbol: I::Symbol) -> bool;
 }
@@ -759,4 +767,5 @@ pub trait ScalarInt<I: Interner>: Copy + Debug + Hash + Eq {
 pub trait TypingEnv<I: Interner>: Copy + Clone + Debug + PartialEq + Eq + Hash {
     fn fully_monomorphized() -> Self;
     fn layout_size(self, interner: I, ty: I::Ty) -> Size;
+    fn post_analysis_no_rigid_aliases(interner: I, def_id: I::DefId) -> Self;
 }

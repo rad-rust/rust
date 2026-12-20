@@ -51,6 +51,9 @@ impl<'tcx, 'ptcx> PatCtxt<'tcx, 'ptcx> {
         match c.kind() {
             ty::ConstKind::Alias(_, alias_const) => convert.alias_to_pat(alias_const, ty),
             ty::ConstKind::Value(value) => convert.valtree_to_pat(value),
+            ty::ConstKind::Error(guard) => {
+                Box::new(Pat { span, ty, kind: PatKind::Error(guard), extra: None })
+            }
             _ => span_bug!(span, "Invalid `ConstKind` for `const_to_pat`: {:?}", c),
         }
     }
@@ -322,9 +325,12 @@ impl<'tcx> ConstToPat<'tcx> {
                         }) => {
                             if let_expr.pat.span == self.span {
                                 // `if let CONST = expr` -> `if CONST == expr`.
-                                Some(SuggestEq::ReplaceWithEq {
+                                let matching_initializer =
+                                    let_expr.init.span.find_ancestor_in_same_ctxt(self.span);
+
+                                matching_initializer.map(|init_span| SuggestEq::ReplaceWithEq {
                                     removal: span.until(self.span),
-                                    eq: self.span.between(let_expr.init.span),
+                                    eq: self.span.between(init_span),
                                     ty,
                                     manual_partialeq_impl,
                                 })
@@ -378,7 +384,7 @@ impl<'tcx> ConstToPat<'tcx> {
                 let variant_index = VariantIdx::from_u32(variant_index.to_leaf().to_u32());
                 PatKind::Variant {
                     adt_def: *adt_def,
-                    args,
+                    args: *args,
                     variant_index,
                     subpatterns: self
                         .lower_field_values_to_fieldpats(fields.iter().map(|ct| ct.to_value())),
@@ -481,7 +487,14 @@ impl<'tcx> ConstToPat<'tcx> {
             }
         };
 
-        Box::new(Pat { span, ty, kind, extra: None })
+        let mut pat = Box::new(Pat { span, ty, kind, extra: None });
+        if matches!(ty.kind(), ty::Array(..) | ty::Slice(_)) {
+            // Record the original constant value on array and slice nodes, so
+            // that match lowering can compare the scrutinee against the whole
+            // constant at once, rather than element by element.
+            pat.extra.get_or_insert_default().expanded_const_value = Some(value);
+        }
+        pat
     }
 }
 

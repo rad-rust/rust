@@ -46,7 +46,7 @@ impl Locations {
             for (stmt_idx, stmt) in bb_data.statements.iter().enumerate() {
                 add_location(stmt.id, bb_idx, stmt_idx);
             }
-            add_location(bb_data.terminator().id, bb_idx, bb_data.statements.len());
+            add_location(bb_data.terminator.id, bb_idx, bb_data.statements.len());
         }
 
         if !ids.is_empty() {

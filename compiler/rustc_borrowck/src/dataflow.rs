@@ -10,7 +10,9 @@ use rustc_mir_dataflow::impls::{
 use rustc_mir_dataflow::{Analysis, GenKill, JoinSemiLattice};
 use tracing::debug;
 
-use crate::{BorrowSet, PlaceConflictBias, PlaceExt, RegionInferenceContext, places_conflict};
+use crate::{
+    AccessDepth, BorrowSet, PlaceConflictBias, PlaceExt, RegionInferenceContext, places_conflict,
+};
 
 // This analysis is different to most others. Its results aren't computed with
 // `iterate_to_fixpoint`, but are instead composed from the results of three sub-analyses that are
@@ -210,7 +212,7 @@ impl<'tcx> OutOfScopePrecomputer<'_, 'tcx> {
         }
 
         // The borrow is not dead. Add successor BBs to the work list, if necessary.
-        for succ_bb in first_bb_data.terminator().successors() {
+        for succ_bb in first_bb_data.terminator.successors() {
             if self.visited.insert(succ_bb) {
                 self.visit_stack.push(succ_bb);
             }
@@ -239,7 +241,7 @@ impl<'tcx> OutOfScopePrecomputer<'_, 'tcx> {
             }
 
             // Add successor BBs to the work list, if necessary.
-            for succ_bb in bb_data.terminator().successors() {
+            for succ_bb in bb_data.terminator.successors() {
                 if self.visited.insert(succ_bb) {
                     self.visit_stack.push(succ_bb);
                 }
@@ -314,7 +316,7 @@ impl<'tcx> PoloniusOutOfScopePrecomputer<'_, 'tcx> {
         }
 
         // The loan is not dead. Add successor BBs to the work list, if necessary.
-        for succ_bb in first_bb_data.terminator().successors() {
+        for succ_bb in first_bb_data.terminator.successors() {
             if self.visited.insert(succ_bb) {
                 self.visit_stack.push(succ_bb);
             }
@@ -340,7 +342,7 @@ impl<'tcx> PoloniusOutOfScopePrecomputer<'_, 'tcx> {
             }
 
             // Add successor BBs to the work list, if necessary.
-            for succ_bb in bb_data.terminator().successors() {
+            for succ_bb in bb_data.terminator.successors() {
                 if self.visited.insert(succ_bb) {
                     self.visit_stack.push(succ_bb);
                 }
@@ -446,26 +448,18 @@ impl<'a, 'tcx> Borrows<'a, 'tcx> {
             .map(|bs| bs.iter().copied())
             .into_flat_iter();
 
-        // If the borrowed place is a local with no projections, all other borrows of this
-        // local must conflict. This is purely an optimization so we don't have to call
-        // `places_conflict` for every borrow.
-        if place.projection.is_empty() {
-            if !self.body.local_decls[place.local].is_ref_to_static() {
-                state.kill_all(other_borrows_of_local);
-            }
-            return;
-        }
-
         // By passing `PlaceConflictBias::NoOverlap`, we conservatively assume that any given
         // pair of array indices are not equal, so that when `places_conflict` returns true, we
         // will be assured that two places being compared definitely denotes the same sets of
         // locations.
         let definitely_conflicting_borrows = other_borrows_of_local.filter(|&i| {
-            places_conflict(
+            places_conflict::borrow_conflicts_with_place(
                 self.tcx,
                 self.body,
                 self.borrow_set[i].borrowed_place,
-                place,
+                self.borrow_set[i].kind,
+                place.as_ref(),
+                AccessDepth::Deep,
                 PlaceConflictBias::NoOverlap,
             )
         });
@@ -519,7 +513,7 @@ impl<'tcx> rustc_mir_dataflow::Analysis<'tcx> for Borrows<'_, 'tcx> {
                     if place.ignore_borrow(
                         self.tcx,
                         self.body,
-                        &self.borrow_set.locals_state_at_exit(),
+                        self.borrow_set.locals_state_at_exit(),
                     ) {
                         return;
                     }

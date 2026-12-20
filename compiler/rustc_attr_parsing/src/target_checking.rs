@@ -1,12 +1,13 @@
 use std::borrow::Cow;
 
 use rustc_ast::{AttrStyle, Safety};
-use rustc_attr_ir::target::{AssocCtxt, MethodKind, Target};
-use rustc_attr_ir::{AttrItem, Attribute, AttributeKind};
+use rustc_attr_ir::target::{MethodKind, Target};
+use rustc_attr_ir::{AttrItem, Attribute};
 use rustc_errors::{DiagArgValue, MultiSpan, StashKey};
 use rustc_feature::Features;
 use rustc_lint_defs::builtin::{
-    MISPLACED_DIAGNOSTIC_ATTRIBUTES, UNUSED_ATTRIBUTES, USELESS_DEPRECATED,
+    INVALID_DOC_ATTRIBUTES, MISPLACED_DIAGNOSTIC_ATTRIBUTES, UNUSED_ATTRIBUTES,
+    UNUSED_DOC_COMMENTS, USELESS_DEPRECATED,
 };
 use rustc_span::{BytePos, FileName, RemapPathScopeComponents, Span, Symbol, sym};
 
@@ -28,6 +29,7 @@ pub(crate) enum AllowedTargets<'a> {
     ManuallyChecked,
 }
 
+#[derive(Eq, PartialEq, Copy, Clone)]
 pub(crate) enum AllowedResult {
     Allowed,
     Warn,
@@ -113,12 +115,11 @@ impl<'sess> AttributeParser<'sess> {
 
         // For crate-level attributes we emit a specific set of lints to warn
         // people about accidentally not using them on the crate.
-        if let &AllowedTargets::AllowList(&[Allow(Target::Crate)]) = allowed_targets {
-            Self::check_crate_level(cx, false);
-            return;
-        }
-        if let &AllowedTargets::AllowListWarnRest(&[Allow(Target::Crate)]) = allowed_targets {
-            Self::check_crate_level(cx, true);
+        if let AllowedTargets::AllowList(policies) | AllowedTargets::AllowListWarnRest(policies) = allowed_targets
+            // If only crate is `Allow`
+            && policies.iter().filter(|p| matches!(p, Allow(_))).all(|p| *p == Allow(Target::Crate))
+        {
+            Self::check_crate_level(cx, allowed_targets);
             return;
         }
 
@@ -130,29 +131,41 @@ impl<'sess> AttributeParser<'sess> {
         let allowed_targets = allowed_targets.allowed_targets();
         let (applied, only) = allowed_targets_applied(allowed_targets, cx.target, cx.features);
         let is_diagnostic_attr = cx.attr_path.segments[0] == sym::diagnostic;
+        let is_lint_check_attr = [sym::allow, sym::expect, sym::deny, sym::warn, sym::forbid]
+            .contains(&cx.attr_path.segments[0]);
+
+        let span = if attribute_args.is_empty() {
+            // Example: for the attribute `#[inline]`, name+attribute_args gives "inline",
+            // and the path span covers `inline` which is just what we want.
+            cx.attr_path.span
+        } else {
+            // Example 1: for the attribute `#[repr(C)]`, name+attribute_args gives
+            // "repr(C)", and the inner span covers `repr(C)` which is just what we want.
+            //
+            // Example 2: for the attribute `#[repr(C, packed)]`, name+attribute_args gives
+            // "repr(C)", and the inner span covers `repr(C, packed)` which doesn't match
+            // exactly but is as close as we can get.
+            cx.inner_span
+        };
+        let target_span = if span.ctxt() == cx.target_span.ctxt() && cx.target != Target::Crate {
+            cx.target_span.shrink_to_lo()
+        } else {
+            span
+        };
 
         let diag = InvalidTarget {
-            span: if attribute_args.is_empty() {
-                // Example: for the attribute `#[inline]`, name+attribute_args gives "inline",
-                // and the path span covers `inline` which is just what we want.
-                cx.attr_path.span
-            } else {
-                // Example 1: for the attribute `#[repr(C)]`, name+attribute_args gives
-                // "repr(C)", and the inner span covers `repr(C)` which is just what we want.
-                //
-                // Example 2: for the attribute `#[repr(C, packed)]`, name+attribute_args gives
-                // "repr(C)", and the inner span covers `repr(C, packed)` which doesn't match
-                // exactly but is as close as we can get.
-                cx.inner_span
-            },
+            span,
             attr_span: cx.attr_span,
             name: cx.attr_path.clone(),
             target: cx.target.plural_name(),
+            target_span,
             only: if only { "only " } else { "" },
             applied: DiagArgValue::StrListSepByAnd(applied.into_iter().map(Cow::Owned).collect()),
             attribute_args: attribute_args.to_string(),
             help: Self::target_checking_help(attribute_args, cx),
-            previously_accepted: matches!(result, AllowedResult::Warn) && !is_diagnostic_attr,
+            previously_accepted: matches!(result, AllowedResult::Warn)
+                && !is_diagnostic_attr
+                && !is_lint_check_attr,
             on_macro_call: matches!(cx.target, Target::MacroCall),
         };
 
@@ -170,6 +183,8 @@ impl<'sess> AttributeParser<'sess> {
                     .contains(&cx.target)
                 {
                     USELESS_DEPRECATED
+                } else if cx.attr_path.segments[0] == sym::doc && attribute_args == "" {
+                    UNUSED_DOC_COMMENTS //FIXME this is strange...
                 } else if is_diagnostic_attr {
                     MISPLACED_DIAGNOSTIC_ATTRIBUTES
                 } else {
@@ -212,10 +227,15 @@ impl<'sess> AttributeParser<'sess> {
         }
     }
 
-    pub(crate) fn check_crate_level(cx: &mut AcceptContext<'_, 'sess>, warn: bool) {
-        if cx.target == Target::Crate {
-            return;
-        }
+    pub(crate) fn check_crate_level(
+        cx: &mut AcceptContext<'_, 'sess>,
+        allowed_targets: &AllowedTargets<'_>,
+    ) {
+        let warn = match allowed_targets.is_allowed(cx.target) {
+            AllowedResult::Allowed => return,
+            AllowedResult::Warn => true,
+            AllowedResult::Error => false,
+        };
 
         let name = cx.attr_path.to_string();
         let is_used_as_inner = cx.attr_style == AttrStyle::Inner;
@@ -235,6 +255,16 @@ impl<'sess> AttributeParser<'sess> {
                 (true, src.path(RemapPathScopeComponents::DIAGNOSTICS).display().to_string())
             })
             .unwrap_or_default();
+
+        if name == "doc" {
+            let diag = crate::diagnostics::AttrCrateLevelOnly { attr_span };
+            if warn {
+                cx.emit_lint(INVALID_DOC_ATTRIBUTES, diag, attr_span);
+            } else {
+                cx.emit_err(diag);
+            }
+            return;
+        }
 
         let diag = crate::diagnostics::InvalidAttrStyle {
             name,
@@ -345,12 +375,11 @@ impl<'sess> AttributeParser<'sess> {
             .into_iter()
             .filter_map(|attr| {
                 match attr {
-                    Attribute::Parsed(AttributeKind::DocComment { span, .. }) => Some(*span),
-                    // FIXME: We shouldn't need to special-case `doc`!
-                    Attribute::Parsed(AttributeKind::Doc(attr)) => Some(attr.first_span),
                     // Checked during attribute parsing target checking
                     Attribute::Parsed(_) => None,
-                    Attribute::Unparsed(attr) => Some(attr.span),
+                    Attribute::Tool { item: attr, .. } | Attribute::DeriveHelper(attr) => {
+                        Some(attr.span)
+                    }
                 }
             })
             .collect::<Vec<_>>();
@@ -480,64 +509,3 @@ impl<'f, 'sess> AcceptContext<'f, 'sess> {
         }
     }
 }
-
-/// This is the list of all targets to which a attribute can be applied
-/// This is used for:
-/// - `rustc_dummy`, which can be applied to all targets
-/// - Attributes that are not parted to the new target system yet can use this list as a placeholder
-pub(crate) const ALL_TARGETS: &[Policy] = {
-    use Policy::Allow;
-    &[
-        Allow(Target::ExternCrate),
-        Allow(Target::Use),
-        Allow(Target::Static),
-        Allow(Target::Const),
-        Allow(Target::Fn),
-        Allow(Target::Closure),
-        Allow(Target::Mod),
-        Allow(Target::ForeignMod),
-        Allow(Target::GlobalAsm),
-        Allow(Target::TyAlias),
-        Allow(Target::Enum),
-        Allow(Target::Variant),
-        Allow(Target::Struct),
-        Allow(Target::Field),
-        Allow(Target::Union),
-        Allow(Target::Trait),
-        Allow(Target::TraitAlias),
-        Allow(Target::Impl { of_trait: false }),
-        Allow(Target::Impl { of_trait: true }),
-        Allow(Target::Expression),
-        Allow(Target::Statement),
-        Allow(Target::Arm),
-        Allow(Target::AssocConst(AssocCtxt::Impl { of_trait: false })),
-        Allow(Target::AssocConst(AssocCtxt::Trait)),
-        Allow(Target::AssocConst(AssocCtxt::Impl { of_trait: true })),
-        Allow(Target::Method(MethodKind::Inherent)),
-        Allow(Target::Method(MethodKind::Trait { body: false })),
-        Allow(Target::Method(MethodKind::Trait { body: true })),
-        Allow(Target::Method(MethodKind::TraitImpl)),
-        Allow(Target::AssocTy(AssocCtxt::Impl { of_trait: false })),
-        Allow(Target::AssocTy(AssocCtxt::Trait)),
-        Allow(Target::AssocTy(AssocCtxt::Impl { of_trait: true })),
-        Allow(Target::ForeignFn),
-        Allow(Target::ForeignStatic),
-        Allow(Target::ForeignTy),
-        Allow(Target::MacroDef),
-        Allow(Target::Param),
-        Allow(Target::PatField),
-        Allow(Target::ExprField),
-        Allow(Target::WherePredicate),
-        Allow(Target::MacroCall),
-        Allow(Target::Crate),
-        Allow(Target::Delegation { mac: false }),
-        Allow(Target::Delegation { mac: true }),
-        Allow(Target::ConstParam),
-        Allow(Target::LifetimeParam),
-        Allow(Target::TypeParam),
-        Allow(Target::Loop),
-        Allow(Target::ForLoop),
-        Allow(Target::While),
-        Allow(Target::Break),
-    ]
-};

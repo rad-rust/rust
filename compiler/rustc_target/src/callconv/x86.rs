@@ -1,8 +1,12 @@
+use std::num::NonZeroU32;
+
 use rustc_abi::{
     AddressSpace, Align, BackendRepr, Float, HasDataLayout, Primitive, Reg, RegKind, TyAndLayout,
 };
 
-use crate::callconv::{ArgAbi, ArgAttribute, FnAbi, PassMode, TyAbiInterface};
+use crate::callconv::{
+    ArgAbi, ArgAttribute, ArgAttributes, CastTarget, FnAbi, IndirectMode, PassMode, TyAbiInterface,
+};
 use crate::spec::{HasTargetSpec, RustcAbi};
 
 /// Is this a struct with a single float field?
@@ -21,7 +25,7 @@ where
         return match layout.backend_repr {
             BackendRepr::Scalar(scalar) => match scalar.primitive() {
                 Primitive::Float(float) => float.size() == outer_size,
-                Primitive::Int(_, _) | Primitive::Pointer(_) => false,
+                Primitive::Bool | Primitive::Int(_, _) | Primitive::Pointer(_) => false,
             },
             BackendRepr::Memory { .. } => {
                 // Structs, unions and arrays all qualify.
@@ -40,8 +44,31 @@ where
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Flavor {
-    General { regparam: Option<u32> },
-    FastcallOrVectorcall,
+    General { regparam: Option<NonZeroU32> },
+    Fastcall,
+    Vectorcall,
+}
+
+pub(crate) fn pass_on_x87_floating_point_stack<'a, C, Ty>(cx: &C, arg_abi: &mut ArgAbi<'a, Ty>)
+where
+    Ty: TyAbiInterface<'a, C> + Copy,
+    C: HasDataLayout,
+{
+    let mut cast: CastTarget = match arg_abi.layout.size.bytes() {
+        4 => Reg::f32().into(),
+        8 => Reg::f64().into(),
+        _ => unreachable!("arg must be the size of a `f32` or `f64`"),
+    };
+    cast.pass_via_x87_floating_point_stack = true;
+    // Forward whether the argument is `NoUndef` or not to improve codegen.
+    cast.attrs = if let PassMode::Direct(attrs) = arg_abi.mode {
+        attrs
+    } else if super::layout_is_noundef(arg_abi.layout, cx) {
+        ArgAttribute::NoUndef.into()
+    } else {
+        ArgAttributes::new()
+    };
+    arg_abi.mode = PassMode::Cast { pad_i32_count: 0, cast: Box::new(cast) };
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +82,13 @@ where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout + HasTargetSpec,
 {
+    if ret.layout.is_x87_f80(cx) {
+        ret.cast_to(Reg::x87_f80());
+        return;
+    }
+    // "vectorcall" returns floats in `xmm0`, and soft float also does not use the x87 stack.
+    let uses_x87_return = cx.target_spec().rustc_abi != Some(RustcAbi::Softfloat)
+        && opts.flavor != Flavor::Vectorcall;
     if ret.layout.is_aggregate() && ret.layout.is_sized() {
         // Returning a structure. Most often, this will use
         // a hidden first argument. On some platforms, though,
@@ -77,6 +111,10 @@ where
             if is_single_fp_element(ret.layout, cx) {
                 match ret.layout.size.bytes() {
                     2 => ret.cast_to(Reg::f16()),
+                    // The calling convention passes `f32`/`f64` returns via the x87 stack. Tell
+                    // the backend to convert to an `x87_f80` manually to avoid LLVM quieting
+                    // signalling NaNs when loading/storing to/from the x87 stack.
+                    4 | 8 if uses_x87_return => pass_on_x87_floating_point_stack(cx, ret),
                     4 => ret.cast_to(Reg::f32()),
                     8 => ret.cast_to(Reg::f64()),
                     _ => ret.make_indirect(),
@@ -93,6 +131,11 @@ where
         } else {
             ret.make_indirect();
         }
+    } else if uses_x87_return
+        && let BackendRepr::Scalar(scalar) = ret.layout.backend_repr
+        && matches!(scalar.primitive(), Primitive::Float(Float::F32 | Float::F64))
+    {
+        pass_on_x87_floating_point_stack(cx, ret);
     } else {
         ret.extend_integer_width_to(32);
     }
@@ -107,7 +150,11 @@ where
     let align_4 = Align::from_bytes(4).unwrap();
     let align_16 = Align::from_bytes(16).unwrap();
 
-    if arg.layout.is_aggregate() {
+    if arg.layout.is_x87_f80(cx) {
+        // This branch and cast are not technically required, but it makes the IR more readable.
+        arg.cast_to(Reg::x87_f80());
+        return;
+    } else if arg.layout.is_aggregate() {
         // We need to compute the alignment of the `byval` argument. The rules can be found in
         // `X86_32ABIInfo::getTypeStackAlignInBytes` in Clang's `TargetInfo.cpp`. Summarized
         // here, they are:
@@ -143,7 +190,7 @@ where
             }
         }
 
-        let byval_align = if arg.layout.align.abi < align_4 {
+        let byval_align = if arg.layout.align < align_4 {
             // (1.)
             align_4
         } else if t.is_like_darwin && contains_vector(cx, arg.layout) {
@@ -182,15 +229,11 @@ where
         classify_arg(cx, arg);
     }
 
-    fill_inregs(cx, fn_abi, opts, false);
+    fill_inregs(cx, fn_abi, opts);
 }
 
-pub(crate) fn fill_inregs<'a, Ty, C>(
-    cx: &C,
-    fn_abi: &mut FnAbi<'a, Ty>,
-    opts: X86Options,
-    rust_abi: bool,
-) where
+pub(crate) fn fill_inregs<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>, opts: X86Options)
+where
     Ty: TyAbiInterface<'a, C> + Copy,
 {
     // Mark arguments as InReg like clang does it,
@@ -212,26 +255,29 @@ pub(crate) fn fill_inregs<'a, Ty, C>(
     // arguments on the stack.
     let mut free_regs = match opts.flavor {
         _ if fn_abi.c_variadic => 0,
-        Flavor::FastcallOrVectorcall => 2,
-        Flavor::General { regparam } => u64::from(regparam.unwrap_or(0)),
+        Flavor::Fastcall | Flavor::Vectorcall => 2,
+        Flavor::General { regparam: None } => 0,
+        Flavor::General { regparam: Some(n) } => u64::from(n.get()),
     };
 
     if free_regs == 0 {
         return;
     }
 
-    // For types generating PassMode::Cast, InRegs will not be set.
-    // Maybe, this is a FIXME
-    let has_casts = fn_abi.args.iter().any(|arg| matches!(arg.mode, PassMode::Cast { .. }));
-    if has_casts && rust_abi {
-        return;
-    }
-
     for arg in fn_abi.args.iter_mut() {
         let attrs = match arg.mode {
+            PassMode::Indirect { ref mut attrs, address_space: _, mode: IndirectMode::Pointer } => {
+                if free_regs > 0 {
+                    free_regs -= 1;
+                    attrs.set(ArgAttribute::InReg);
+                }
+
+                continue;
+            }
             PassMode::Ignore | PassMode::Indirect { attrs: _, address_space: _, mode: _ } => {
                 continue;
             }
+            PassMode::Cast { .. } if arg.layout.is_x87_f80(cx) => continue,
             PassMode::Direct(ref mut attrs) => attrs,
             PassMode::Pair(..)
             | PassMode::IndirectUnsized { attrs: _, meta_attrs: _ }

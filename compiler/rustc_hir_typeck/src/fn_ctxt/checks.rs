@@ -1,3 +1,4 @@
+// ignore-tidy-file-filelength
 use std::ops::Deref;
 use std::{fmt, iter};
 
@@ -41,9 +42,8 @@ use crate::diagnostics::{ExprParenthesesNeeded, SuggestPtrNullMut, SuggestRawMut
 use crate::fn_ctxt::arg_matrix::{ArgMatrix, Compatibility, Error, ExpectedIdx, ProvidedIdx};
 use crate::gather_locals::Declaration;
 use crate::inline_asm::InlineAsmCtxt;
-use crate::method::probe::IsSuggestion;
-use crate::method::probe::Mode::MethodCall;
 use crate::method::probe::ProbeScope::TraitsInScope;
+use crate::method::probe::{IsSuggestion, Mode};
 use crate::{
     BreakableCtxt, Diverges, Expectation, FnCtxt, GatherLocalsVisitor, LoweredTy, Needs,
     TupleArgumentsFlag, diagnostics, struct_span_code_err,
@@ -209,7 +209,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         // Lowering info if a splatted function is being called.
         fn_id: SplatLoweringInfo<'tcx>,
         // The generics of the function being called. Only used for splatting
-        callee_generic_args: Option<ty::GenericArgsRef<'tcx>>,
+        callee_generic_args: Option<ty::GenericArgs<'tcx>>,
     ) {
         let tcx = self.tcx;
 
@@ -387,7 +387,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
             // 3. Check if the formal type is actually equal to the checked one
             //    and register any such obligations for future type checks.
-            let formal_ty_error = self.at(&self.misc(provided_arg.span), self.param_env).eq(
+            let formal_ty_error = self.eq_raw(
+                &self.misc(provided_arg.span),
+                self.param_env,
                 DefineOpaqueTypes::Yes,
                 formal_input_ty,
                 coerced_ty,
@@ -508,8 +510,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 // We use implementations of VaArgSafe as the source of truth. On some embedded
                 // targets, c_double is f32 and c_int/c_uing are i16/u16, and these types implement
                 // VaArgSafe there. On all other targets, these types do not implement VaArgSafe.
-                //
-                // cfg(bootstrap): change the if let to an unwrap.
                 let arg_ty = self.structurally_resolve_type(arg.span, arg_ty);
                 if let Some(trait_def_id) = tcx.lang_items().va_arg_safe()
                     && self
@@ -597,7 +597,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         // Lowering info if a splatted function is being called.
         fn_id: SplatLoweringInfo<'tcx>,
         // The generics of the function being called. Only used for splatting
-        callee_generic_args: Option<ty::GenericArgsRef<'tcx>>,
+        callee_generic_args: Option<ty::GenericArgs<'tcx>>,
     ) -> TupledArgCheckOutcome<'tcx> {
         let (first_tupled_arg_index, is_self_splatted) = tuple_arguments.tupled_arg_index();
         let Some(first_tupled_arg_index) = first_tupled_arg_index else {
@@ -924,6 +924,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         let mut err = fn_call_diag_ctxt.initial_final_diagnostic();
         fn_call_diag_ctxt.suggest_confusable(&mut err);
+        fn_call_diag_ctxt.detect_missing_turbofish(&mut err);
 
         // As we encounter issues, keep track of what we want to provide for the suggestion.
 
@@ -1054,6 +1055,10 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             ast::LitKind::Int(i, ast::LitIntType::Unsuffixed) => {
                 let opt_ty = expected.to_option(self).and_then(|ty| match ty.kind() {
                     ty::Int(_) | ty::Uint(_) => Some(ty),
+                    // If we have an expected type that is an `IntVar`, we can just reuse the
+                    // `IntVar` rather than creating a new one and then later unifying them.
+                    // (But we don't want to do this for `ExpectCastableToType`.)
+                    ty::Infer(ty::IntVar(_)) if matches!(expected, ExpectHasType(_)) => Some(ty),
                     // These exist to direct casts like `0x61 as char` to use
                     // the right integer type to cast from, instead of falling back to
                     // i32 due to no further constraints.
@@ -1081,6 +1086,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             ast::LitKind::Float(_, ast::LitFloatType::Unsuffixed) => {
                 let opt_ty = expected.to_option(self).and_then(|ty| match ty.kind() {
                     ty::Float(_) => Some(ty),
+                    // See the comment on the `ty::Infer(ty::IntVar(_))` case above.
+                    ty::Infer(ty::FloatVar(_)) if matches!(expected, ExpectHasType(_)) => Some(ty),
                     _ => None,
                 });
                 opt_ty.unwrap_or_else(|| self.next_float_var(lit.span, Some(lint_id)))
@@ -1911,8 +1918,50 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     }
                 }
             }
+            let def_kind = self.tcx.def_kind(def_id);
+            if let DefKind::AssocFn = def_kind {
+                let parent_def_id = self.tcx.parent(def_id);
+                spans.push_span_context(self.tcx.def_span(parent_def_id).shrink_to_lo());
+            }
             err.span_note(spans, format!("{} defined here", self.tcx.def_descr(def_id)));
-            if let DefKind::Fn | DefKind::AssocFn = self.tcx.def_kind(def_id)
+            if let DefKind::AssocFn = def_kind
+                && !is_method
+                && let parent_def_id = self.tcx.parent(def_id)
+                && let Some(callee_ty) = callee_ty
+                && let ty::FnDef(_def_id, args) = callee_ty.kind()
+                && let DefKind::Trait = self.tcx.def_kind(parent_def_id)
+                && let Ok(Some(traits::ImplSource::UserDefined(pick))) = self.probe(|_| {
+                    let trait_ref = ty::TraitRef::new(
+                        self.tcx,
+                        parent_def_id,
+                        args.skip_binder()
+                            .truncate_to(self.tcx, self.tcx.generics_of(parent_def_id)),
+                    );
+                    let obligation = traits::Obligation::new(
+                        self.tcx,
+                        traits::ObligationCause::dummy(),
+                        self.param_env,
+                        trait_ref,
+                    );
+                    SelectionContext::new(self).select(&obligation)
+                })
+            {
+                err.span_note(
+                    self.tcx.def_span(pick.impl_def_id),
+                    format!(
+                        "{} provided through this {}`impl`",
+                        self.tcx.def_descr(def_id),
+                        if let ty::Param(_) =
+                            self.tcx.type_of(pick.impl_def_id).skip_binder().kind()
+                        {
+                            "blanket "
+                        } else {
+                            ""
+                        },
+                    ),
+                );
+            }
+            if let DefKind::Fn | DefKind::AssocFn = def_kind
                 && let ty::Param(_) =
                     self.tcx.fn_sig(def_id).instantiate_identity().skip_binder().output().kind()
                 && let parent = self.tcx.hir_get_parent_item(call_expr.hir_id).def_id
@@ -2095,14 +2144,14 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         is_method: bool,
     ) -> Option<(IndexVec<ExpectedIdx, (Option<GenericIdx>, FnParam<'_>)>, &hir::Generics<'_>)>
     {
-        let (sig, generics, body_id, params) = match self.tcx.hir_get_if_local(def_id)? {
+        let (sig, generics, params) = match self.tcx.hir_get_if_local(def_id)? {
             hir::Node::TraitItem(&hir::TraitItem {
                 generics,
                 kind: hir::TraitItemKind::Fn(sig, trait_fn),
                 ..
             }) => match trait_fn {
-                hir::TraitFn::Required(params) => (sig, generics, None, Some(params)),
-                hir::TraitFn::Provided(body) => (sig, generics, Some(body), None),
+                hir::TraitFn::Required(params) => (sig, generics, params),
+                hir::TraitFn::Provided(body) => (sig, generics, self.tcx.hir_body(body).params),
             },
             hir::Node::ImplItem(&hir::ImplItem {
                 generics,
@@ -2112,11 +2161,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             | hir::Node::Item(&hir::Item {
                 kind: hir::ItemKind::Fn { sig, generics, body, .. },
                 ..
-            }) => (sig, generics, Some(body), None),
+            }) => (sig, generics, self.tcx.hir_body(body).params),
             hir::Node::ForeignItem(&hir::ForeignItem {
                 kind: hir::ForeignItemKind::Fn(sig, params, generics),
                 ..
-            }) => (sig, generics, None, Some(params)),
+            }) => (sig, generics, params),
             _ => return None,
         };
 
@@ -2137,29 +2186,18 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 None
             }
         });
-        let mut params_with_generics: IndexVec<ExpectedIdx, _> = match (body_id, params) {
-            (Some(_), Some(_)) | (None, None) => unreachable!(),
-            (Some(body), None) => {
-                let params = self.tcx.hir_body(body).params;
-                let params = params
-                    .get(is_method as usize..params.len() - sig.decl.c_variadic() as usize)?;
-                debug_assert_eq!(params.len(), fn_inputs.len());
-                fn_inputs.zip(params.iter().map(FnParam::Param)).collect()
-            }
-            (None, Some(params)) => {
-                let params = params
-                    .get(is_method as usize..params.len() - sig.decl.c_variadic() as usize)?;
-                debug_assert_eq!(params.len(), fn_inputs.len());
-                fn_inputs.zip(params.iter().map(|&ident| FnParam::Ident(ident))).collect()
-            }
-        };
+
+        let params =
+            params.get(is_method as usize..params.len() - sig.decl.c_variadic() as usize)?;
+        debug_assert_eq!(params.len(), fn_inputs.len());
+        let mut params_with_generics: IndexVec<ExpectedIdx, _> =
+            fn_inputs.zip(params.iter().map(FnParam::Param)).collect();
+
         for param in generics.params {
             if let hir::GenericParamKind::Const { arg_pos: Some(pos), .. } = param.kind
                 && let Some(idx) = (pos as usize).checked_sub(is_method as usize)
             {
-                params_with_generics
-                    .raw
-                    .insert(idx, (None, FnParam::Ident(Some(param.name.ident()))));
+                params_with_generics.raw.insert(idx, (None, FnParam::GenericParam(param)));
             }
         }
         Some((params_with_generics, generics))
@@ -2189,20 +2227,15 @@ impl<'tcx> Visitor<'tcx> for FindClosureArg<'tcx> {
 #[derive(Clone, Copy)]
 enum FnParam<'hir> {
     Param(&'hir hir::Param<'hir>),
-    Ident(Option<Ident>),
+    /// For function args const generics
+    GenericParam(&'hir hir::GenericParam<'hir>),
 }
 
 impl FnParam<'_> {
     fn span(&self) -> Span {
         match self {
             Self::Param(param) => param.span,
-            Self::Ident(ident) => {
-                if let Some(ident) = ident {
-                    ident.span
-                } else {
-                    DUMMY_SP
-                }
-            }
+            Self::GenericParam(param) => param.span,
         }
     }
 
@@ -2218,8 +2251,8 @@ impl FnParam<'_> {
                     {
                         Some(ident.name)
                     }
-                    FnParam::Ident(ident)
-                        if let Some(ident) = ident
+                    FnParam::GenericParam(param)
+                        if let ident = param.name.ident()
                             && ident.name != kw::Underscore =>
                     {
                         Some(ident.name)
@@ -3227,6 +3260,45 @@ impl<'a, 'tcx> ArgMatchingCtxt<'a, 'tcx> {
         self.annotate_alternative_method_deref(err, self.call_expr, None);
     }
 
+    fn detect_missing_turbofish(&self, err: &mut Diag<'_>) {
+        if self.tcx.dcx().has_errors().is_none() {
+            return;
+        }
+        let mut iter = self.provided_args.iter().peekable();
+        while let Some(arg) = iter.next() {
+            let hir::ExprKind::Binary(lt, lt_left, lt_right) = arg.kind else {
+                continue;
+            };
+            let hir::BinOpKind::Lt = lt.node else { continue };
+            let hir::ExprKind::Path(_) = lt_left.kind else { continue };
+            let hir::ExprKind::Path(_) = lt_right.kind else { continue };
+
+            let Some(mut next) = iter.next() else { break };
+            loop {
+                match next.kind {
+                    hir::ExprKind::Binary(gt, gt_left, gt_right)
+                        if let hir::BinOpKind::Gt = gt.node
+                            && let hir::ExprKind::Path(_) = gt_left.kind
+                            && let hir::ExprKind::Call(..) = gt_right.kind =>
+                    {
+                        // We've encountered a likely missing turbofish error, for which we've already
+                        // emitted a more targeted diagnostic during name resolution making this one
+                        // redundant (`LateResolutionVisitor::detect_missing_turbofish`).
+                        err.downgrade_to_delayed_bug();
+                    }
+                    hir::ExprKind::Path(_) => {
+                        if let Some(n) = iter.next() {
+                            next = n;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+    }
+
     /// A "softer" version of the `demand_compatible`, which checks types without persisting them,
     /// and treats error types differently
     /// This will allow us to "probe" for other argument orders that would likely have been correct
@@ -3386,14 +3458,14 @@ impl<'a, 'tcx> ArgsCtxt<'a, 'tcx> {
         if let Some(callee_ty) = self.call_ctxt.callee_ty
             && let Ok(Some(assoc)) = self.call_ctxt.fn_ctxt.probe_op(
                 call_name.span,
-                MethodCall,
+                Mode::MethodCall,
                 Some(call_name),
                 None,
                 IsSuggestion(true),
                 callee_ty.peel_refs(),
                 self.call_ctxt.callee_expr.unwrap().hir_id,
                 TraitsInScope,
-                |mut ctxt| ctxt.probe_for_similar_candidate(),
+                |mut ctxt| ctxt.probe_for_similar_candidate(&[]),
             )
             && assoc.is_method()
         {
@@ -3637,9 +3709,9 @@ fn only_keep_structural_changes<'tcx>(
             formal_ty: Ty<'tcx>,
             _expected_ty: Ty<'tcx>,
             _def_id: DefId,
-            formal_args: ty::GenericArgsRef<'tcx>,
-            expected_args: ty::GenericArgsRef<'tcx>,
-            mk: impl FnOnce(ty::GenericArgsRef<'tcx>) -> Ty<'tcx>,
+            formal_args: ty::GenericArgs<'tcx>,
+            expected_args: ty::GenericArgs<'tcx>,
+            mk: impl FnOnce(ty::GenericArgs<'tcx>) -> Ty<'tcx>,
         ) -> RelateResult<'tcx, Ty<'tcx>> {
             let new_args = relate::relate_args_invariantly(self, formal_args, expected_args)?;
 

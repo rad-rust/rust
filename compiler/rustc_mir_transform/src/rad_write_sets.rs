@@ -75,10 +75,10 @@ struct Await {
 fn find_await(body: &Body<'_>, suspend: BasicBlock) -> Await {
     // Resume block of the Yield must end in `goto head`
     let unrecognised = |what| span_bug!(body.span, "`.await` at {suspend:?}: {what}");
-    let TerminatorKind::Yield { resume, .. } = body[suspend].terminator().kind else {
+    let TerminatorKind::Yield { resume, .. } = body[suspend].terminator.kind else {
         unrecognised("not a `Yield`")
     };
-    let TerminatorKind::Goto { target: head, .. } = body[resume].terminator().kind else {
+    let TerminatorKind::Goto { target: head, .. } = body[resume].terminator.kind else {
         unrecognised("its resume block doesn't jump back to the loop head")
     };
 
@@ -112,12 +112,12 @@ fn find_await(body: &Body<'_>, suspend: BasicBlock) -> Await {
     // Walk down the CFG from the `Ready` exit until the awaitee is dead, skipping unwind paths and
     // unreachable edges.
     let normal = |bb: BasicBlock| {
-        !body[bb].is_cleanup && !matches!(body[bb].terminator().kind, TerminatorKind::Unreachable)
+        !body[bb].is_cleanup && !matches!(body[bb].terminator.kind, TerminatorKind::Unreachable)
     };
     let mut stack: Vec<BasicBlock> = blocks
         .iter()
         .filter(|&bb| bb != suspend)
-        .flat_map(|bb| body[bb].terminator().successors())
+        .flat_map(|bb| body[bb].terminator.successors())
         .filter(|&succ| !blocks.contains(succ) && normal(succ))
         .collect();
 
@@ -140,14 +140,12 @@ fn find_await(body: &Body<'_>, suspend: BasicBlock) -> Await {
             continue;
         }
 
-        if matches!(
-            body[bb].terminator().kind,
-            TerminatorKind::Yield { .. } | TerminatorKind::Return
-        ) {
+        if matches!(body[bb].terminator.kind, TerminatorKind::Yield { .. } | TerminatorKind::Return)
+        {
             unrecognised("no `StorageDead` of the awaitee after the loop")
         }
 
-        stack.extend(body[bb].terminator().successors().filter(|&succ| normal(succ)));
+        stack.extend(body[bb].terminator.successors().filter(|&succ| normal(succ)));
     }
     Await { suspend, head, blocks, ends }
 }
@@ -222,6 +220,8 @@ struct AwaitPlan<'tcx> {
 struct IntervalPlan<'tcx> {
     from: IntervalStart,
     write_set: WriteSet<'tcx>,
+    /// Stuff that a rollback restores, including state from an `.await`
+    restore_set: WriteSet<'tcx>,
 }
 
 /// The write set of one checkpoint: the writes in the code it covers and what it must copy
@@ -272,6 +272,7 @@ impl CheckpointPlan<'_> {
             for interval in &plan.intervals {
                 let checkpoints = AwaitCheckpoints {
                     interval_writes: list(&interval.write_set),
+                    restore_writes: list(&interval.restore_set),
                     effects: list(&plan.effects),
                     loop_head: loop_head_id(plan.loop_head)?,
                     ends: locs_to_ids(&plan.ends)?,
@@ -312,7 +313,7 @@ fn analyze<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<CheckpointPlan<
     let awaits: Vec<Await> = body
         .basic_blocks
         .iter_enumerated()
-        .filter(|(_, data)| matches!(data.terminator().kind, TerminatorKind::Yield { .. }))
+        .filter(|(_, data)| matches!(data.terminator.kind, TerminatorKind::Yield { .. }))
         .map(|(bb, _)| find_await(body, bb))
         .collect();
     if awaits.is_empty() {
@@ -349,9 +350,8 @@ fn analyze<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<CheckpointPlan<
 
     let awaits = awaits
         .iter()
-        .zip(live_after)
         .enumerate()
-        .map(|(index, (awaited, live))| analysis.await_plan(index, awaited, live))
+        .map(|(index, awaited)| analysis.await_plan(index, awaited, &live_after))
         .collect();
     Some(CheckpointPlan { loans, upvars, awaits })
 }
@@ -376,7 +376,7 @@ impl<'tcx> Analysis<'_, 'tcx> {
         &self,
         index: usize,
         awaited: &Await,
-        live: DenseBitSet<Local>,
+        live_after: &[DenseBitSet<Local>],
     ) -> AwaitPlan<'tcx> {
         let body = self.body;
 
@@ -441,13 +441,31 @@ impl<'tcx> Analysis<'_, 'tcx> {
                     // Stop at the end of another `.await`, which starts an interval of its own
                     stack.extend(
                         body[bb]
-                            .terminator()
+                            .terminator
                             .successors()
                             .filter(|succ| !self.end_of.contains_key(succ)),
                     );
                 }
-                let saved = saved_at(body, &self.liveness, index);
-                IntervalPlan { from, write_set: self.write_set(&code, saved, &no_pending) }
+
+                // Find the locals live across the Yield of the to `.await`
+                let mut saved = DenseBitSet::new_empty(body.local_decls.len());
+                for (saved_local, local) in self.liveness.saved_locals.iter_enumerated() {
+                    if self.liveness.live_locals_at_suspension_points[index].contains(saved_local) {
+                        saved.insert(local);
+                    }
+                }
+                let write_set = self.write_set(&code, saved, &no_pending);
+
+                // Find which locals are live at the rollback of the from `.await`
+                let (saved, pending) = match from {
+                    IntervalStart::Entry => {
+                        let none = || DenseBitSet::new_empty(body.local_decls.len());
+                        (none(), none())
+                    }
+                    IntervalStart::Await(earlier) => self.split_saved(&live_after[earlier]),
+                };
+                let restore_set = self.write_set(&code, saved, &pending);
+                IntervalPlan { from, write_set, restore_set }
             })
             .collect();
 
@@ -464,16 +482,7 @@ impl<'tcx> Analysis<'_, 'tcx> {
                     .map(|statement_index| Location { block: end.block, statement_index }),
             );
         }
-        // Only locals that some `Yield` stores have a slot in the future yet
-        let mut saved = live.clone();
-        let mut pending = live;
-        for local in saved.clone().iter() {
-            if self.liveness.saved_locals.get(local).is_some() {
-                pending.remove(local);
-            } else {
-                saved.remove(local);
-            }
-        }
+        let (saved, pending) = self.split_saved(&live_after[index]);
         let effects = self.write_set(&code, saved, &pending);
 
         let predecessors = body.basic_blocks.predecessors();
@@ -498,6 +507,21 @@ impl<'tcx> Analysis<'_, 'tcx> {
             pending,
             loop_head,
         }
+    }
+
+    /// Split `live` into the locals that some `Yield` stores in the future and locals that exist only
+    /// in the `poll` frame
+    fn split_saved(&self, live: &DenseBitSet<Local>) -> (DenseBitSet<Local>, DenseBitSet<Local>) {
+        let mut saved = DenseBitSet::new_empty(live.domain_size());
+        let mut pending = DenseBitSet::new_empty(live.domain_size());
+        for local in live.iter() {
+            if self.liveness.saved_locals.get(local).is_some() {
+                saved.insert(local);
+            } else {
+                pending.insert(local);
+            }
+        }
+        (saved, pending)
     }
 
     /// Find what the checkpoint covering `code` must copy, given the locals `saved` in the future
@@ -534,6 +558,10 @@ impl<'tcx> Analysis<'_, 'tcx> {
             {
                 match self.object(place, &saved) {
                     Some(object) => record(&mut objects, object, Depth::Shallow),
+                    // Commit the `.await` output since a rollback jumps back after it is written
+                    None if pending.contains(place.local) => {
+                        record(&mut objects, CheckpointObject::Stack(place.local), Depth::Shallow)
+                    }
                     // Drop glue can write through the references the dropped local holds, even
                     // when the local itself isn't needed after the checkpoint
                     None if context == MutatingUseContext::Drop => {}
@@ -678,7 +706,7 @@ impl<'tcx> Analysis<'_, 'tcx> {
             // A call can write through any reference among its arguments, or its destination's
             Effect::Call => {
                 let TerminatorKind::Call { func, args, destination, .. } =
-                    &self.body[location.block].terminator().kind
+                    &self.body[location.block].terminator.kind
                 else {
                     return None;
                 };
@@ -938,13 +966,13 @@ impl<'tcx> Visitor<'tcx> for LocalDefsVisitor<'_, 'tcx> {
 /// Whether `block` is part of a loop
 fn on_cycle(body: &Body<'_>, block: BasicBlock) -> bool {
     let mut seen = DenseBitSet::new_empty(body.basic_blocks.len());
-    let mut stack: Vec<BasicBlock> = body[block].terminator().successors().collect();
+    let mut stack: Vec<BasicBlock> = body[block].terminator.successors().collect();
     while let Some(bb) = stack.pop() {
         if bb == block {
             return true;
         }
         if seen.insert(bb) {
-            stack.extend(body[bb].terminator().successors());
+            stack.extend(body[bb].terminator.successors());
         }
     }
     false
@@ -992,8 +1020,7 @@ fn print<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, plan: &CheckpointPlan<'tcx>
     eprintln!("  entry: {:?}", plan.entry());
     for (index, awaited) in plan.awaits.iter().enumerate() {
         let suspend = awaited.suspend;
-        let span =
-            source_map.span_to_diagnostic_string(body[suspend].terminator().source_info.span);
+        let span = source_map.span_to_diagnostic_string(body[suspend].terminator.source_info.span);
         eprintln!("  .await {index} ({suspend:?}) at {span}");
 
         for interval in &awaited.intervals {
@@ -1003,6 +1030,7 @@ fn print<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, plan: &CheckpointPlan<'tcx>
             };
             eprintln!("    before, since {start}:");
             print_write_set(tcx, body, plan.loans, &interval.write_set);
+            eprintln!("      restore: {:?}", interval.restore_set.objects);
         }
 
         eprintln!("    effects, until {:?}:", awaited.ends);
@@ -1042,7 +1070,7 @@ fn print_write_set<'tcx>(
             }
             Effect::Call => {
                 let mut head = String::new();
-                body[location.block].terminator().kind.fmt_head(&mut head).unwrap();
+                body[location.block].terminator.kind.fmt_head(&mut head).unwrap();
                 let id = id_label(body, location);
                 eprintln!("      {location:?} {id:<5} call       {head}");
             }
@@ -1197,17 +1225,6 @@ impl<'tcx> Targets<'tcx> {
             Some(_) => self.outside = self.outside.max(Some(OutsideKind::Unknown)),
         }
     }
-}
-
-/// The locals at the `index`th checkpoint
-fn saved_at(body: &Body<'_>, liveness: &LivenessInfo, index: usize) -> DenseBitSet<Local> {
-    let mut saved = DenseBitSet::new_empty(body.local_decls.len());
-    for (saved_local, local) in liveness.saved_locals.iter_enumerated() {
-        if liveness.live_locals_at_suspension_points[index].contains(saved_local) {
-            saved.insert(local);
-        }
-    }
-    saved
 }
 
 /// What an instruction in a segment does to memory
