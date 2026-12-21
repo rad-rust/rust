@@ -4,7 +4,7 @@
 use rustc_abi::VariantIdx;
 use rustc_data_structures::thin_vec::ThinVec;
 use rustc_index::IndexVec;
-use rustc_middle::mir::interpret::Scalar;
+use rustc_middle::mir::interpret::{GlobalAlloc, Scalar};
 use rustc_middle::mir::*;
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::{self, CoroutineArgs, CoroutineArgsExt, GenericArg, Ty, TyCtxt};
@@ -540,26 +540,53 @@ fn emit_regions_call<'tcx>(
     Ok(RegionsCall { target: after, dest })
 }
 
+// TODO: This is a bit messy. Consider improving this with better anchoring, a dedicated linker region, or generating a compile-time const table 
 fn find_flash_anchor<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<ConstOperand<'tcx>> {
     let typing_env = body.typing_env(tcx);
 
-    body.basic_blocks.iter().flat_map(|block| &block.statements).find_map(|statement| {
-        let StatementKind::Assign(assign) = &statement.kind else { return None };
-        let Rvalue::Use(Operand::Constant(constant), _) = &assign.1 else { return None };
-        let ty::Ref(_, pointee, Mutability::Not) = *constant.const_.ty().kind() else {
-            return None;
+    for statement in body.basic_blocks.iter().flat_map(|bb| &bb.statements) {
+        let StatementKind::Assign((_, Rvalue::Use(Operand::Constant(c), _))) = &statement.kind
+        else {
+            continue;
         };
 
-        // Code inlined from other crates is skipped, since it can differ between the builds
+        let ty::Ref(_, pointee, Mutability::Not) = *c.const_.ty().kind() else {
+            continue;
+        };
+
         let scope = &body.source_scopes[statement.source_info.scope];
         if scope.inlined.is_some() || scope.inlined_parent_scope.is_some() {
-            return None;
+            continue;
         }
 
-        // A zero sized or unsized pointee isn't a place in the image
-        let layout = tcx.layout_of(typing_env.as_query_input(pointee)).ok()?;
-        (layout.is_sized() && !layout.is_zst()).then(|| (**constant).clone())
-    })
+        let Ok(layout) = tcx.layout_of(typing_env.as_query_input(pointee)) else {
+            continue;
+        };
+        if !layout.is_sized() || layout.is_zst() || !pointee.is_freeze(tcx, typing_env) {
+            continue;
+        }
+
+        let Ok(ConstValue::Scalar(Scalar::Ptr(ptr, _))) =
+            c.const_.eval(tcx, typing_env, c.span)
+        else {
+            continue;
+        };
+
+        let GlobalAlloc::Static(def_id) = tcx.global_alloc(ptr.provenance.alloc_id()) else {
+            continue;
+        };
+
+        if tcx.static_mutability(def_id) != Some(Mutability::Not)
+            || tcx.codegen_fn_attrs(def_id).link_section.is_some()
+            || tcx.is_foreign_item(def_id)
+        {
+            continue;
+        }
+
+        return Some((**c).clone());
+    }
+
+    None
 }
 
 fn build_regions<'tcx>(
