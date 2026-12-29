@@ -464,7 +464,20 @@ impl<'tcx> Analysis<'_, 'tcx> {
                     }
                     IntervalStart::Await(earlier) => self.split_saved(&live_after[earlier]),
                 };
-                let restore_set = self.write_set(&code, saved, &pending);
+                let mut restore_set = self.write_set(&code, saved, &pending);
+                // Every live local needs to be in the restore set, since a local can change without
+                // a write to it when a later local reuses its slot or an SEU hits it
+                for local in restore_set.saved.iter() {
+                    if let Some(object) = self.object(local.into(), &restore_set.saved) {
+                        record(&mut restore_set.objects, object, Depth::Shallow);
+                    }
+                }
+                for local in pending.iter() {
+                    let object = CheckpointObject::Stack(local);
+                    record(&mut restore_set.objects, object, Depth::Shallow);
+                }
+                let upvars = CheckpointObject::Upvar(None);
+                record(&mut restore_set.objects, upvars, Depth::Shallow);
                 IntervalPlan { from, write_set, restore_set }
             })
             .collect();
