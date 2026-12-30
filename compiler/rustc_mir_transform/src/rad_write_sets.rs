@@ -596,11 +596,6 @@ impl<'tcx> Analysis<'_, 'tcx> {
         WriteSet { saved, writes, not_saved, objects }
     }
 
-    /// Helper to find the FieldIdx of a Local, see CoroutineSavedLocals::get
-    fn saved_field(saved: &DenseBitSet<Local>, local: Local) -> FieldIdx {
-        FieldIdx::from_usize(saved.iter().take_while(|&l| l < local).count())
-    }
-
     /// Find the saved local or upvar that holds `place` if it's stored in the future here
     fn object(&self, place: Place<'_>, saved: &DenseBitSet<Local>) -> Option<CheckpointObject> {
         if !in_future(place, saved) {
@@ -614,10 +609,9 @@ impl<'tcx> Analysis<'_, 'tcx> {
             return Some(CheckpointObject::Upvar(field));
         }
 
-        let field = Self::saved_field(saved, place.local);
         let slot = self.liveness.saved_locals.get(place.local)?;
 
-        Some(CheckpointObject::Saved(field, slot))
+        Some(CheckpointObject::Saved(slot))
     }
 
     /// Figure out which objects an instruction can write through its pointers

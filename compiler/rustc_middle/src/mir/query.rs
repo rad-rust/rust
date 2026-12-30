@@ -266,7 +266,7 @@ pub enum CheckpointObject {
     /// The coroutine's state, which `StateTransform` writes at every suspension
     Discriminant,
     /// A local `StateTransform` stores in the future, as slot `_sN` of the coroutine layout
-    Saved(FieldIdx, CoroutineSavedLocal),
+    Saved(CoroutineSavedLocal),
     /// A captured upvar (an argument of the async fn), or all of them if the field is unknown
     Upvar(Option<FieldIdx>),
     /// A local in the `poll` frame that is live after an `.await` but not stored in the future

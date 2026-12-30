@@ -12,7 +12,7 @@ use rustc_span::{Span, Spanned, sym};
 
 use super::rad_protected::locate_stmts::{Locations, ResolvedLocations};
 use super::rad_protected::logger::Logger;
-use super::rad_protected::regions::Env;
+use super::rad_protected::regions::RegionTable;
 use super::rad_protected::runtime_items::{RegionsFn, RuntimeItems};
 use super::rad_protected::suspend_site::{SuspendSite, suspend_sites};
 use crate::PassPolicy;
@@ -73,7 +73,28 @@ impl<'tcx> crate::MirPass<'tcx> for RadAddCheckpoints {
         // Make sure that the sites match the actual number of plan
         assert_eq!(sites.len(), groups.len(), "suspensions don't match the plan");
 
-        let entry = match emit_entry(tcx, body, &runtime, &table.entry) {
+        // Allocate every region's ID once, and checkpoints will select from specific roots
+        let (entry_site, this) = generate_starting_restore_site(body);
+        let plans = table.intervals.values().flat_map(|plan| {
+            [&plan.interval_writes[..], &plan.restore_writes[..], &plan.effects[..]]
+        });
+        
+        let all_objects = std::iter::once(&table.entry[..])
+            .chain(plans)
+            .flatten()
+            .copied()
+            .collect();
+
+        let regions = match RegionTable::build(tcx, body, this, all_objects) {
+            Ok(r) => r,
+            Err(err_msg) => {
+                Logger::error(&format!("checkpoints skipped: {err_msg}"));
+                Logger::report(tcx);
+                return;
+            }
+        };
+
+        let entry = match emit_entry(tcx, body, entry_site, &regions, &runtime, &table.entry) {
             Ok(s) => s,
             Err(err_msg) => {
                 Logger::error(&format!("entry skipped: {err_msg}"));
@@ -88,7 +109,7 @@ impl<'tcx> crate::MirPass<'tcx> for RadAddCheckpoints {
             assert_eq!(site.state.as_usize(), CoroutineArgs::RESERVED_VARIANTS + index);
 
             let result: Result<BasicBlock, String> = try {
-                let this = Env::coroutine_place(body, site.block)?;
+                let this = RegionTable::coroutine_place(body, site.block)?;
                 let &(_, plan) =
                     group.first().ok_or_else(|| "no interval ends at this `.await`".to_string())?;
                 let agree = group.iter().all(|(_, other)| {
@@ -109,7 +130,7 @@ impl<'tcx> crate::MirPass<'tcx> for RadAddCheckpoints {
                 split_at(tcx, body, end);
 
                 let end_site = site.new_block(end.block);
-                emit_restore_site(tcx, body, end_site, this, &runtime, &plan.effects)?
+                emit_restore_site(tcx, body, end_site, this, &regions, &runtime, &plan.effects)?
             };
 
             match result {
@@ -125,7 +146,7 @@ impl<'tcx> crate::MirPass<'tcx> for RadAddCheckpoints {
         // Build checkpoint and restore sites for each of the awaits we just built in restore_sites
         for (index, (site, group)) in sites.into_iter().zip(&groups).enumerate() {
             let locations = locations.get(index);
-            let result = emit_await(tcx, body, site, group, locations, &runtime, &restore_sites);
+            let result = emit_await(tcx, body, site, group, locations, &regions, &runtime, &restore_sites);
 
             if let Err(err_msg) = result {
                 Logger::error(&format!("state {} skipped: {}", site.state.as_usize(), err_msg));
@@ -141,15 +162,16 @@ impl<'tcx> crate::MirPass<'tcx> for RadAddCheckpoints {
 fn emit_entry<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &mut Body<'tcx>,
+    site: SuspendSite,
+    regions: &RegionTable<'tcx>,
     runtime: &RuntimeItems<'tcx>,
     objects: &[(CheckpointObject, Depth)],
 ) -> Result<BasicBlock, String> {
-    let (site, this) = generate_starting_restore_site(body);
     if objects.is_empty() {
         // A rollback to the function entry has nothing to restore when the function has no args
         return Ok(site.block);
     }
-    emit_restore_site(tcx, body, site, this, runtime, objects)
+    emit_restore_site(tcx, body, site, regions.this, regions, runtime, objects)
 }
 
 /// Emit the checkpoint and rollback of an `.await`. Since an `.await` can be reached from multiple
@@ -179,10 +201,11 @@ fn emit_await<'tcx>(
     site: SuspendSite,
     group: &[(IntervalStart, &AwaitCheckpoints)],
     locations: &ResolvedLocations,
+    regions: &RegionTable<'tcx>,
     runtime: &RuntimeItems<'tcx>,
     restore_sites: &[BasicBlock],
 ) -> Result<(), String> {
-    let this = Env::coroutine_place(body, site.block)?;
+    let this = RegionTable::coroutine_place(body, site.block)?;
 
     let span = body.span;
     let source_info = SourceInfo::outermost(span);
@@ -232,6 +255,7 @@ fn emit_await<'tcx>(
             body,
             site.new_block(arm),
             this,
+            regions,
             &runtime.checkpoint,
             site.state,
             &plan.interval_writes,
@@ -285,6 +309,7 @@ fn emit_await<'tcx>(
             body,
             SuspendSite { block: arm, state },
             this,
+            regions,
             &runtime.restore,
             state,
             &plan.restore_writes,
@@ -329,11 +354,12 @@ fn emit_restore_site<'tcx>(
     body: &mut Body<'tcx>,
     site: SuspendSite,
     this: Place<'tcx>,
+    regions: &RegionTable<'tcx>,
     runtime: &RuntimeItems<'tcx>,
     objects: &[(CheckpointObject, Depth)],
 ) -> Result<BasicBlock, String> {
     let commit_call =
-        emit_regions_call(tcx, body, site, this, &runtime.await_effects, site.state, objects)?;
+        emit_regions_call(tcx, body, site, this, regions, &runtime.await_effects, site.state, objects)?;
 
     // Mark this site as the last one that ran, even when the `.await` did not suspend
     let mark = StatementKind::SetDiscriminant { place: Box::new(this), variant_index: site.state };
@@ -373,6 +399,7 @@ fn emit_regions_call<'tcx>(
     body: &mut Body<'tcx>,
     site: SuspendSite,
     this: Place<'tcx>,
+    table: &RegionTable<'tcx>,
     func: &RegionsFn<'tcx>,
     state: VariantIdx,
     objects: &[(CheckpointObject, Depth)],
@@ -380,8 +407,8 @@ fn emit_regions_call<'tcx>(
     let span = body.span;
     let source_info = SourceInfo::outermost(span);
 
-    let env = Env::new(tcx, body, site, objects);
-    let regions = env.get_regions(this)?;
+    assert_eq!(this, table.this, "The coroutine is reached through different places");
+    let regions = table.select(objects);
 
     let n = regions.len() as u64;
     let total_bytes: u64 = regions.iter().map(|r| r.size).sum();
