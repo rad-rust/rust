@@ -10,9 +10,9 @@ use super::walker::{self, Request};
 
 pub(crate) use super::walker::Region;
 
-/// The size of the runtime's snapshot table
+/// The size of the runtime's snapshot table per task
 /// Must match the runtime's MAX_IDS const
-const MAX_IDS: u32 = 512;
+const MAX_IDS: u32 = 64;
 
 /// Every region of a coroutine and its ID, computed once per body. Each runtime call then
 /// selects the regions it needs

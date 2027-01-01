@@ -3,7 +3,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 #[stable(feature = "rad_protected", since = "1.95.0")]
-pub type Regions<'a> = &'a [(*mut u8, usize, bool)];
+pub type Regions<'a> = &'a [(*mut u8, usize, u32)];
 
 unsafe extern "Rust" {
     fn __rad_checkpoint(site: u32, future: usize, future_size: usize, flash_anchor: usize, regions: Regions<'_>) -> bool;
